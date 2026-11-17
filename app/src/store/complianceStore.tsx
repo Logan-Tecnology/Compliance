@@ -73,7 +73,7 @@ function normalizeClientData(input: TenantData | null | undefined, name?: string
 }
 
 export function StoreProvider({ children }: { children: React.ReactNode }) {
-  const { selectedClient } = useActiveClient();
+  const { selectedClient, isLoading: clientsLoading } = useActiveClient();
   const { user } = useAuth();
   const clientId = selectedClient?.id ?? 'default';
 
@@ -92,7 +92,8 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   });
 
   const [isLoading, setIsLoading] = useState(false);
-  const [isReady, setIsReady] = useState(false);
+  const [readyClientId, setReadyClientId] = useState<string | null>(null);
+  const isReady = selectedClient?.id ? readyClientId === selectedClient.id : !clientsLoading;
   const [toasts, setToasts] = useState<Toast[]>([]);
   const saveTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -102,11 +103,11 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
 
     async function loadClientData() {
       if (!selectedClient?.id) {
-        setIsReady(true);
+        if (!clientsLoading) setReadyClientId(null);
         return;
       }
       setIsLoading(true);
-      setIsReady(false);
+      setReadyClientId(null);
 
       try {
         const res = await complianceService.getState(selectedClient.id);
@@ -155,7 +156,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       } finally {
         if (!cancelled) {
           setIsLoading(false);
-          setIsReady(true);
+          setReadyClientId(selectedClient.id);
         }
       }
     }
@@ -165,7 +166,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     return () => {
       cancelled = true;
     };
-  }, [selectedClient?.id, selectedClient?.nome, user?.id]);
+  }, [selectedClient?.id, selectedClient?.nome, user?.id, clientsLoading]);
 
   const tenantId = selectedClient?.id || state.session.tenantId || clientId;
   const data = state.data[tenantId] ?? loganTenant(selectedClient?.nome, selectedClient?.cnpj || undefined);
@@ -236,11 +237,11 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
 
   const reload = useCallback(async () => {
     if (!selectedClient?.id) {
-      setIsReady(true);
+      if (!clientsLoading) setReadyClientId(null);
       return;
     }
     setIsLoading(true);
-    setIsReady(false);
+    setReadyClientId(null);
     try {
       const res = await complianceService.getState(selectedClient.id);
       if (!res?.data) return;
@@ -261,9 +262,9 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       console.warn('[ComplianceStore] Erro ao recarregar dados do cliente:', err);
     } finally {
       setIsLoading(false);
-      setIsReady(true);
+      setReadyClientId(selectedClient.id);
     }
-  }, [selectedClient?.id, selectedClient?.nome, selectedClient?.cnpj, user?.id]);
+  }, [selectedClient?.id, selectedClient?.nome, selectedClient?.cnpj, user?.id, clientsLoading]);
 
   const reset = useCallback(async () => {
     if (!selectedClient?.id) return;
