@@ -10,8 +10,13 @@ export default function NormHub() {
   const { id } = useParams();
   const [sp] = useSearchParams();
   const d = useData();
+  const { isReady, isLoading } = useStore();
   const norm = normById(Number(id));
-  if (!norm || !d.activeNorms.includes(norm.id)) return <Navigate to="/norms" replace />;
+  if (!norm) return <Navigate to="/norms" replace />;
+  if (!isReady || isLoading) {
+    return <div className="flex min-h-[40vh] items-center justify-center text-sm text-slate-400">Carregando…</div>;
+  }
+  if (!d.activeNorms.includes(norm.id)) return <Navigate to="/norms" replace />;
   if (sp.get('section') === 'privacidade' && norm.code === '27701') return <Privacy />;
   return <Hub normId={norm.id} />;
 }

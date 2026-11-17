@@ -25,6 +25,7 @@ interface Ctx {
   reset: () => void;
   reload: () => Promise<void>;
   isLoading: boolean;
+  isReady: boolean;
 }
 
 const StoreCtx = createContext<Ctx>(null as unknown as Ctx);
@@ -91,6 +92,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   });
 
   const [isLoading, setIsLoading] = useState(false);
+  const [isReady, setIsReady] = useState(false);
   const [toasts, setToasts] = useState<Toast[]>([]);
   const saveTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -99,8 +101,12 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     let cancelled = false;
 
     async function loadClientData() {
-      if (!selectedClient?.id) return;
+      if (!selectedClient?.id) {
+        setIsReady(true);
+        return;
+      }
       setIsLoading(true);
+      setIsReady(false);
 
       try {
         const res = await complianceService.getState(selectedClient.id);
@@ -147,7 +153,10 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
           session: { ...s.session, tenantId: selectedClient.id, userId: user?.id ? String(user.id) : null },
         }));
       } finally {
-        if (!cancelled) setIsLoading(false);
+        if (!cancelled) {
+          setIsLoading(false);
+          setIsReady(true);
+        }
       }
     }
 
@@ -226,8 +235,12 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   }, [update, me]);
 
   const reload = useCallback(async () => {
-    if (!selectedClient?.id) return;
+    if (!selectedClient?.id) {
+      setIsReady(true);
+      return;
+    }
     setIsLoading(true);
+    setIsReady(false);
     try {
       const res = await complianceService.getState(selectedClient.id);
       if (!res?.data) return;
@@ -248,6 +261,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       console.warn('[ComplianceStore] Erro ao recarregar dados do cliente:', err);
     } finally {
       setIsLoading(false);
+      setIsReady(true);
     }
   }, [selectedClient?.id, selectedClient?.nome, selectedClient?.cnpj, user?.id]);
 
@@ -274,7 +288,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
 
   return (
     <StoreCtx.Provider value={{
-      state, setState, tenantId, clientId: tenantId || clientId, tenant, data, me, update, log, toast, toasts, reset, reload, isLoading
+      state, setState, tenantId, clientId: tenantId || clientId, tenant, data, me, update, log, toast, toasts, reset, reload, isLoading, isReady
     }}>
       {children}
     </StoreCtx.Provider>
