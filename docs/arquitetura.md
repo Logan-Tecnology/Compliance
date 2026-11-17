@@ -10,7 +10,7 @@
 | Dados existentes | Migração do `compliance_client_state` atual |
 | Rotas | Na raiz de `compliance.logan.com.br` |
 | IA | Configuração própria (`ai_config`) |
-| Docling | Instância própria (`compliance-docling`) |
+| Docling | Compartilhado com o Gestor (`gestor-docling`) |
 
 ## Containers
 
@@ -19,7 +19,7 @@ compliance-site (Nginx/SPA)  ──/api──►  compliance-api (Express)
                                              │
                                              ├── compliance-db (PostgreSQL)
                                              ├── R2/local (storage exclusivo)
-                                             ├── compliance-docling (PDF → Markdown)
+                                             └── gestor-docling (PDF → Markdown, compartilhado)
                                              └── provedor de IA (config própria)
 ```
 
@@ -54,4 +54,4 @@ Preservar os IDs de clientes/contratos/usuários é essencial porque o JSONB do 
 
 - `POST /api/ai/generate` usa a `ai_config` local.
 - `POST /api/documents/convert` envia PDFs/DOCX para o `compliance-docling`.
-- O Docling usa extração rápida de PDFs com camada de texto (`pypdfium2`) e OCR apenas para digitalizados, com limite de páginas e conversão serializada para evitar OOM.
+- O Docling compartilhado (`gestor-docling`) usa extração rápida de PDFs com camada de texto (`pypdfium2`) e OCR apenas para digitalizados, com limite de páginas e conversão serializada para evitar OOM. O diretório `docling-service/` permanece para uma instância dedicada opcional.

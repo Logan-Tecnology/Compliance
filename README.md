@@ -1,6 +1,6 @@
 # Logan Compliance
 
-Módulo **SGI / Compliance** da Suíte Logan, separado em aplicação, banco de dados, storage, IA e Docling próprios.
+Módulo **SGI / Compliance** da Suíte Logan, separado em aplicação, banco de dados, storage e IA próprios, com Docling compartilhado com o Gestor.
 
 - **Domínio:** https://compliance.logan.com.br
 - **Frontend:** React + Vite + Tailwind, rotas na raiz (`/documents`, `/audits`, `/norms`...)
@@ -8,7 +8,7 @@ Módulo **SGI / Compliance** da Suíte Logan, separado em aplicação, banco de 
 - **Banco:** PostgreSQL próprio (`compliance`)
 - **Storage:** bucket/prefixo exclusivo do Compliance
 - **IA:** configuração própria (`ai_config`)
-- **Docling:** instância própria para leitura de PDFs
+- **Docling:** compartilhado com o Gestor (`gestor-docling`) para leitura de PDFs
 - **Autenticação:** login, usuários, sessões e senhas próprios
 
 ## Estrutura
@@ -32,7 +32,7 @@ Módulo **SGI / Compliance** da Suíte Logan, separado em aplicação, banco de 
 │       ├── pages/compliance/
 │       ├── services/
 │       └── store/
-├── docling-service/     # microserviço FastAPI/Docling
+├── docling-service/     # instância dedicada opcional (por padrão usa gestor-docling)
 ├── docker-compose.yml
 ├── nginx.conf
 └── .env.example

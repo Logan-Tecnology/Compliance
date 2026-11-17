@@ -27,9 +27,9 @@ function complianceProxyUrl(clientId, key) {
 }
 
 function complianceObjectUrl(clientId, key) {
-  if (storageService.getDriver() === 'local') return complianceProxyUrl(clientId, key);
-  const publicBase = (env.r2.publicBaseUrl || '').replace(/\/$/, '');
-  return publicBase ? `${publicBase}/${key}` : complianceProxyUrl(clientId, key);
+  // Arquivos do Compliance são sempre servidos pelo proxy autenticado da API,
+  // mesmo quando o bucket possui URL pública configurada.
+  return complianceProxyUrl(clientId, key);
 }
 
 async function getState(req, res) {

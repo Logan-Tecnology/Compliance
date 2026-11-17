@@ -59,28 +59,10 @@ services:
     networks:
       - n8n_default
 
-  compliance-docling:
-    build: ./docling-service
-    container_name: compliance-docling
-    restart: unless-stopped
-    environment:
-      DOCLING_FAST_PDF_TEXT: ${DOCLING_FAST_PDF_TEXT:-true}
-      DOCLING_OCR_ENABLED: ${DOCLING_OCR_ENABLED:-true}
-      DOCLING_TABLE_STRUCTURE: ${DOCLING_TABLE_STRUCTURE:-false}
-      DOCLING_MAX_PAGES: ${DOCLING_MAX_PAGES:-80}
-      OMP_NUM_THREADS: "2"
-      MKL_NUM_THREADS: "2"
-      TORCH_NUM_THREADS: "2"
-    volumes:
-      - compliance_docling_cache:/root/.cache/docling
-    healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
-      interval: 10s
-      timeout: 5s
-      retries: 5
-      start_period: 120s
-    networks:
-      - n8n_default
+  # Docling é compartilhado com o Gestor na rede n8n_default.
+  # A API usa DOCLING_URL=http://gestor-docling:8000.
+  # O diretório ./docling-service permanece no repositório para uma instância
+  # dedicada opcional (quando o Compliance for movido para outro servidor).
 
 networks:
   n8n_default:
@@ -88,4 +70,3 @@ networks:
 
 volumes:
   compliance_pg_data:
-  compliance_docling_cache:
