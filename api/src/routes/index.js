@@ -2,6 +2,7 @@ const express = require('express');
 const pool = require('../config/database');
 const authRoutes = require('./authRoutes');
 const clientRoutes = require('./clientRoutes');
+const adminRoutes = require('./adminRoutes');
 const complianceRoutes = require('./complianceRoutes');
 const aiRoutes = require('./aiRoutes');
 const documentRoutes = require('./documentRoutes');
@@ -19,6 +20,7 @@ router.get('/health', async (req, res) => {
 
 router.use('/auth', authRoutes);
 router.use('/clients', clientRoutes);
+router.use('/admin', adminRoutes);
 router.use('/compliance', complianceRoutes);
 router.use('/ai', aiRoutes);
 router.use('/documents', documentRoutes);

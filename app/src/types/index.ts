@@ -4,6 +4,7 @@ export interface AIConfig {
   endpoint?: string;
   temperature?: number;
   max_tokens?: number;
+  hasApiKey?: boolean;
   custom_settings?: {
     systemPrompt?: string;
     topP?: number;

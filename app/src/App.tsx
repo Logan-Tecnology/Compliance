@@ -9,6 +9,7 @@ import { ComplianceLayout } from '@/components/compliance/ComplianceLayout';
 import { Login } from '@/pages/Login';
 import { ForgotPassword } from '@/pages/ForgotPassword';
 import { ResetPassword } from '@/pages/ResetPassword';
+import { Admin } from '@/pages/Admin';
 
 const Dashboard = lazy(() => import('@/pages/compliance/Dashboard'));
 const DepartmentalPanel = lazy(() => import('@/pages/compliance/DepartmentalPanel'));
@@ -125,6 +126,7 @@ export default function App() {
                   <Route path="interested-parties" element={<InterestedParties />} />
                   <Route path="action-plans" element={<ActionPlans />} />
                   <Route path="activity-log" element={<ActivityLog />} />
+                  <Route path="admin" element={<Admin />} />
                   <Route path="legacy-import" element={<LegacyImport />} />
                   <Route path="user/painel" element={<MyPanel />} />
                   <Route path="user/tasks" element={<MyTasks />} />

@@ -396,7 +396,7 @@ const ORG_LINKS = [
 ];
 
 export function AdminSidebar({ collapsed, setCollapsed }: { collapsed: boolean; setCollapsed: (v: boolean) => void }) {
-  const { data } = useStore();
+  const { data, me } = useStore();
   const loc = useLocation();
   const p = loc.pathname;
   const [normsOpen, setNormsOpen] = useState(true);
@@ -410,6 +410,7 @@ export function AdminSidebar({ collapsed, setCollapsed }: { collapsed: boolean; 
 
   if (collapsed) {
     const icons: [string, string][] = [['/', 'LayoutGrid'], ['/departmental-panel', 'BarChart3'], ['/norms', 'BookOpen'], ['/certification-journey', 'Flag'], ['/documents', 'FileText'], ['/calendar', 'CalendarDays'], ['/user/tasks', 'Briefcase'], ['/trainings', 'GraduationCap'], ['/pendencias', 'ClipboardList'], ['/complaints', 'MessageSquareWarning'], ['/qualidade', 'ShieldCheck'], ['/support', 'Headphones'], ['/help', 'CircleHelp'], ['/settings', 'Building2']];
+    if (me.role === 'Administrador') icons.push(['/admin', 'Settings']);
     return (
       <aside className="relative flex w-16 shrink-0 flex-col border-r border-slate-200 bg-white">
         <div className="flex h-[66px] items-center justify-center border-b border-slate-100"><img src="/favicon.png" className="h-8 w-8" /></div>
@@ -465,6 +466,7 @@ export function AdminSidebar({ collapsed, setCollapsed }: { collapsed: boolean; 
         <SideLink to="/qualidade" icon="ShieldCheck" label="Qualidade" />
         <SideLink to="/support" icon="Headphones" label="Suporte" />
         <SideLink to="/help" icon="CircleHelp" label="Ajuda" badge="Novo!" />
+        {me.role === 'Administrador' && <SideLink to="/admin" icon="Settings" label="Administração" />}
         <Group icon="Building2" label="Organização" open={orgOpen} setOpen={setOrgOpen} activeMatch={ORG_LINKS.some(([to]) => p === to)}>
           {ORG_LINKS.map(([to, ic, l]) => <SideLink key={to + l} to={to} icon={ic} label={l} small />)}
         </Group>
