@@ -1,7 +1,7 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { createSeed, loganTenant } from '@/data/compliance/seed';
 import type { AppState, TenantData, User, Tenant } from '@/types/compliance';
-import { NORMS } from '@/data/compliance/norms';
+import { NORMS, PRIVACY_MODULES } from '@/data/compliance/norms';
 import { useActiveClient } from '@/store/ActiveClientContext';
 import { useAuth } from '@/store/AuthContext';
 import { complianceService } from '@/services/complianceService';
@@ -54,6 +54,16 @@ function normalizeClientData(input: TenantData | null | undefined, name?: string
   for (const key of ARRAY_KEYS) {
     if (!Array.isArray(merged[key])) merged[key] = (defaults as any)[key];
   }
+  const privacyByKey = new Map((Array.isArray(merged.privacy) ? merged.privacy : []).map((item: any) => [item.key, item]));
+  merged.privacy = PRIVACY_MODULES.map((module) => {
+    const existing: any = privacyByKey.get(module.key);
+    return {
+      key: module.key,
+      ownerId: existing?.ownerId ?? null,
+      progress: Number(existing?.progress) || 0,
+      content: existing?.content || '',
+    };
+  });
   merged.docTypes = (merged.docTypes?.length ? merged.docTypes : defaults.docTypes).map((dt: any) => ({
     ...dt,
     sections: Array.isArray(dt.sections) && dt.sections.length ? dt.sections : defaults.docTypes[0].sections,

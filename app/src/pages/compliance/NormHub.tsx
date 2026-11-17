@@ -95,9 +95,12 @@ function Privacy() {
   const [edit, setEdit] = useState<string | null>(null);
   const [content, setContent] = useState('');
   const [tab, setTab] = useState<'config' | 'req'>('config');
-  const [owner, setOwner] = useState(d.dsarConfig.ownerId ?? '');
-  const [days, setDays] = useState(d.dsarConfig.days);
-  const delegated = d.privacy.filter(p => p.ownerId).length;
+  const dsarConfig = d.dsarConfig ?? { ownerId: null, days: 15 };
+  const privacyItems = Array.isArray(d.privacy) ? d.privacy : [];
+  const privacyOf = (key: string) => privacyItems.find(p => p.key === key) ?? { key, ownerId: null, progress: 0, content: '' };
+  const [owner, setOwner] = useState(dsarConfig.ownerId ?? '');
+  const [days, setDays] = useState(dsarConfig.days);
+  const delegated = privacyItems.filter(p => p.ownerId).length;
   const programPct = Math.round(100 / PRIVACY_MODULES.length);
   const cur = PRIVACY_MODULES.find(m => m.key === assign);
   const editing = PRIVACY_MODULES.find(m => m.key === edit);
@@ -117,7 +120,7 @@ function Privacy() {
         <div className="mb-4 flex gap-2 rounded-xl border border-violet-200 bg-violet-50 px-4 py-3 text-sm text-violet-700"><Info className="mt-0.5 h-4 w-4 shrink-0" /><span>Módulo exclusivo para tenants com <b>ISO 27701</b> ativa. Clique em "Delegar" para atribuir responsáveis a cada entregável do programa de privacidade.</span></div>
         <div className="space-y-4">
           {PRIVACY_MODULES.map(m => {
-            const p = d.privacy.find(x => x.key === m.key)!;
+            const p = privacyOf(m.key);
             const u = userById(d, p.ownerId);
             const st = p.progress >= 100 ? 'Concluído' : p.progress > 0 ? 'Em andamento' : 'Não iniciado';
             return (
@@ -170,9 +173,9 @@ function Privacy() {
         </div>
       </div>
       <AssignModal open={!!cur} onClose={() => setAssign(null)} title={`Delegar — ${cur?.title ?? ''}`} current={d.privacy.find(p => p.key === assign)?.ownerId ?? null}
-        onSave={u => { update(x => { const p = x.privacy.find(y => y.key === assign)!; p.ownerId = u; }); log('Privacidade', u ? 'Módulo delegado' : 'Delegação removida'); toast('Delegação atualizada'); }} />
+        onSave={u => { update(x => { const p = x.privacy.find(y => y.key === assign); if (p) p.ownerId = u; else if (assign) x.privacy.push({ key: assign, ownerId: u, progress: 0, content: '' }); }); log('Privacidade', u ? 'Módulo delegado' : 'Delegação removida'); toast('Delegação atualizada'); }} />
       <Modal open={!!editing} onClose={() => setEdit(null)} title={`Editar conteúdo — ${editing?.title ?? ''}`} width="max-w-2xl"
-        footer={<><Button variant="outline" onClick={() => setEdit(null)}>Cancelar</Button><Button onClick={() => { update(x => { const p = x.privacy.find(y => y.key === edit)!; p.content = content; p.progress = content.trim().length > 400 ? 100 : content.trim() ? 50 : 0; }); log('Privacidade', 'Conteúdo atualizado'); toast('Conteúdo salvo'); setEdit(null); }}>Salvar</Button></>}>
+        footer={<><Button variant="outline" onClick={() => setEdit(null)}>Cancelar</Button><Button onClick={() => { update(x => { const p = x.privacy.find(y => y.key === edit); if (p) { p.content = content; p.progress = content.trim().length > 400 ? 100 : content.trim() ? 50 : 0; } else if (edit) { x.privacy.push({ key: edit, ownerId: null, content, progress: content.trim().length > 400 ? 100 : content.trim() ? 50 : 0 }); } }); log('Privacidade', 'Conteúdo atualizado'); toast('Conteúdo salvo'); setEdit(null); }}>Salvar</Button></>}>
         <p className="mb-2 text-xs text-slate-500">{editing?.ref}</p>
         <textarea className="input h-64 font-mono text-xs" value={content} onChange={e => setContent(e.target.value)} placeholder="Descreva as atividades, registros e controles deste módulo..." />
         <p className="mt-1 text-[11px] text-slate-400">O progresso do módulo é calculado pelo preenchimento do conteúdo.</p>

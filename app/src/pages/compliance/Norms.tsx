@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { ChevronDown, ChevronUp, Sparkles, Globe, BookMarked, Building2, BadgeCheck, ArrowRight, Loader2 } from 'lucide-react';
 import { useStore, useData, uid } from '@/store/complianceStore';
-import { NORMS, type NormDef, CLAUSE_GROUPS, groupOfClause } from '@/data/compliance/norms';
+import { NORMS, PRIVACY_MODULES, type NormDef, CLAUSE_GROUPS, groupOfClause } from '@/data/compliance/norms';
 import { Badge, Confirm, cx, Tabs, Toggle } from '@/components/compliance/ui';
 import { aiService } from '@/services/aiService';
 import type { Delegation } from '@/types/compliance';
@@ -51,6 +51,12 @@ Responda a dúvida de forma didática, precisa e prática em até 2 parágrafos 
   const activate = (n: NormDef) => {
     update(x => {
       x.activeNorms.push(n.id);
+      if (n.code === '27701') {
+        const present = new Set((x.privacy || []).map(p => p.key));
+        for (const module of PRIVACY_MODULES) {
+          if (!present.has(module.key)) x.privacy.push({ key: module.key, ownerId: null, progress: 0, content: '' });
+        }
+      }
       const existing = new Set(x.delegations.filter(dd => dd.normId === n.id).map(dd => dd.code));
       const add: Delegation[] = n.clauses.filter(c => !existing.has(c.code)).map(c => ({ id: uid('d'), normId: n.id, code: c.code, title: c.title, ownerId: null, status: 'sem_dono', due: null, inSgd: false, lastActivity: null }));
       x.delegations.push(...add);
