@@ -102,3 +102,22 @@ Detalhes em [`docs/migracao-gestor.md`](docs/migracao-gestor.md).
 - Sincronização opcional de novos clientes/contratos do Gestor.
 - Métricas de uso e auditoria de acessos.
 - Testes automatizados de API e E2E do frontend.
+
+## Deploy automático
+
+O servidor de produção executa o serviço `compliance-autodeploy`, que monitora a branch `main` deste repositório a cada 3 segundos e também recebe webhook de push do GitHub.
+
+Fluxo:
+
+1. `git fetch origin main` e atualização do código em `/docker/logan/compliance` (preservando `.env`).
+2. Reinício/build do `compliance-api` quando houver mudanças na API.
+3. Build da imagem e recriação do `compliance-site` quando houver mudanças no frontend, Dockerfile, Nginx ou `docker-compose.yml`.
+4. Backup do PostgreSQL em segundo plano.
+5. Healthcheck em `https://compliance.logan.com.br/api/health` e registro do commit implantado em `.autodeploy_sha`.
+
+Logs:
+
+```bash
+journalctl -u compliance-autodeploy -f
+tail -f /var/log/compliance-autodeploy.log
+```
