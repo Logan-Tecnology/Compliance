@@ -4,6 +4,7 @@ import { Navigate } from 'react-router-dom';
 import { Building2, KeyRound, Loader2, Save, Sparkles, UserPlus } from 'lucide-react';
 import { useAuth } from '@/store/AuthContext';
 import { useActiveClient } from '@/store/ActiveClientContext';
+import { useStore } from '@/store/complianceStore';
 import { adminService } from '@/services/adminService';
 import { aiService } from '@/services/aiService';
 import { authService } from '@/services/authService';
@@ -12,6 +13,7 @@ import { Button, Card, Field } from '@/components/compliance/ui';
 export function Admin() {
   const { user, isRole } = useAuth();
   const { clients, selectedClient, setSelectedClientId } = useActiveClient();
+  const { reload } = useStore();
   const queryClient = useQueryClient();
 
   const [clientForm, setClientForm] = useState({ nome: '', cnpj: '' });
@@ -48,6 +50,7 @@ export function Admin() {
       setMessage('Cliente criado e vinculado ao seu usuário.');
       await queryClient.invalidateQueries({ queryKey: ['compliance-clients'] });
       setSelectedClientId(client.id);
+      await reload();
     },
     onError: (err: unknown) => setError((err as { response?: { data?: { error?: string } } })?.response?.data?.error ?? 'Falha ao criar cliente.'),
   });
@@ -58,6 +61,7 @@ export function Admin() {
       setUserForm({ full_name: '', email: '', password: '', role: 'USER' });
       setMessage('Usuário criado e vinculado ao cliente selecionado.');
       await queryClient.invalidateQueries({ queryKey: ['admin-users', selectedClient?.id] });
+      await reload();
     },
     onError: (err: unknown) => setError((err as { response?: { data?: { error?: string } } })?.response?.data?.error ?? 'Falha ao criar usuário.'),
   });

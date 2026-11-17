@@ -5,6 +5,7 @@ import { useStore, useData, fmtDate, fmtLong, uid, todayISO, addDays } from '@/s
 import { Badge, Button, Card, Confirm, cx, Field, Modal, PageHeader } from '@/components/compliance/ui';
 import type { Role, User } from '@/types/compliance';
 import { DEMO_PASSWORD } from '@/data/compliance/seed';
+import { useActiveClient } from '@/store/ActiveClientContext';
 
 const ROLES: Role[] = ['Administrador', 'Gestor', 'Usuário', 'Auditor'];
 const roleColor = (r: Role) => (r === 'Administrador' ? 'blue' : r === 'Gestor' ? 'green' : r === 'Auditor' ? 'red' : 'gray') as 'blue' | 'green' | 'red' | 'gray';
@@ -19,6 +20,8 @@ export default function Users() {
   const d = useData();
   const { update, log, toast, setState, state } = useStore();
   const nav = useNavigate();
+  const { selectedClient } = useActiveClient();
+  const noClient = !selectedClient;
   const fileRef = useRef<HTMLInputElement>(null);
   const [tab, setTab] = useState<'all' | 'users' | 'invites'>('all');
   const [invite, setInvite] = useState<{ email: string; role: Role; deptIds: string[] } | null>(null);
@@ -69,10 +72,20 @@ export default function Users() {
       <PageHeader title="Gestão de Usuários" sub="Convide, gerencie roles e atribua departamentos aos membros da equipe"
         actions={<>
           <Button variant="outline" size="lg" onClick={() => { downloadCSV('acessos-usuarios.csv', [['Nome', 'E-mail', 'Papel', 'Status', 'Departamentos', 'Criado em', 'Última atividade'], ...d.users.map(u => [u.name, u.email, u.role, u.status === 'convite' ? 'Convite pendente' : u.status, u.deptIds.map(id => d.departments.find(x => x.id === id)?.name ?? '').join(', '), fmtDate(u.createdAt), fmtDate(u.lastActivity)])]); toast('Exportação gerada'); }}><Download className="h-4 w-4" />Exportar acessos</Button>
-          <Button variant="outline" size="lg" onClick={() => fileRef.current?.click()}><Upload className="h-4 w-4" />Importar via Planilha</Button>
+          <Button variant="outline" size="lg" disabled={noClient} onClick={() => fileRef.current?.click()}><Upload className="h-4 w-4" />Importar via Planilha</Button>
           <input ref={fileRef} type="file" accept=".csv,.txt" className="hidden" onChange={e => { const f = e.target.files?.[0]; if (f) importCSV(f); e.target.value = ''; }} />
-          <Button size="lg" onClick={() => setInvite({ email: '', role: 'Usuário', deptIds: [] })}><UserPlus className="h-4 w-4" />Convidar Usuário</Button>
+          <Button size="lg" disabled={noClient} onClick={() => setInvite({ email: '', role: 'Usuário', deptIds: [] })}><UserPlus className="h-4 w-4" />Convidar Usuário</Button>
         </>} />
+      {noClient && (
+        <Card className="mb-5 flex flex-wrap items-center gap-4 border-amber-200 bg-amber-50 px-5 py-4">
+          <Building2 className="h-5 w-5 shrink-0 text-amber-600" />
+          <div className="min-w-0 flex-1">
+            <p className="text-sm font-semibold text-amber-900">Nenhuma empresa vinculada</p>
+            <p className="text-xs text-amber-800">Os usuários do SGI pertencem a uma empresa. Crie a empresa em Administração — seu usuário será vinculado automaticamente e aparecerá aqui.</p>
+          </div>
+          <Button variant="outline" size="sm" onClick={() => nav('/admin')}><Building2 className="h-4 w-4" />Ir para Administração</Button>
+        </Card>
+      )}
       <div className="mb-5 grid grid-cols-2 gap-4 md:grid-cols-4">
         <Card className="border-blue-100 bg-blue-50/60 py-5 text-center"><div className="text-2xl font-bold text-blue-700">{members.length}</div><div className="text-xs text-blue-700">Total</div></Card>
         <Card className="border-green-100 bg-green-50/60 py-5 text-center"><div className="text-2xl font-bold text-green-700">{members.filter(u => u.status === 'ativo').length}</div><div className="text-xs text-green-700">Ativos</div></Card>
@@ -85,6 +98,13 @@ export default function Users() {
         ))}
       </div>
       <div className="space-y-2.5">
+        {list.length === 0 && (
+          <Card className="px-5 py-8 text-center">
+            <UsersIcon className="mx-auto h-8 w-8 text-slate-300" />
+            <p className="mt-2 text-sm font-semibold text-slate-700">{noClient ? 'Nenhuma empresa selecionada' : 'Nenhum usuário cadastrado'}</p>
+            <p className="mt-1 text-xs text-slate-500">{noClient ? 'Crie a empresa em Administração para começar a gerenciar usuários e convites.' : 'Use "Convidar Usuário" para adicionar colaboradores a esta empresa.'}</p>
+          </Card>
+        )}
         {list.map(u => u.status === 'convite' ? (
           <Card key={u.id} className="flex items-center gap-4 border-amber-100 bg-amber-50/30 px-5 py-4">
             <Clock className="h-5 w-5 text-amber-400" />

@@ -23,6 +23,7 @@ interface Ctx {
   toast: (msg: string, kind?: Toast['kind']) => void;
   toasts: Toast[];
   reset: () => void;
+  reload: () => Promise<void>;
   isLoading: boolean;
 }
 
@@ -214,6 +215,32 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     });
   }, [update, me]);
 
+  const reload = useCallback(async () => {
+    if (!selectedClient?.id) return;
+    setIsLoading(true);
+    try {
+      const res = await complianceService.getState(selectedClient.id);
+      if (!res?.data) return;
+      const clientData = normalizeClientData(res.data, selectedClient.nome, selectedClient.cnpj || undefined);
+      setState(s => ({
+        ...s,
+        data: { ...s.data, [selectedClient.id]: clientData },
+        session: {
+          ...s.session,
+          tenantId: selectedClient.id,
+          userId: user?.id ? String(user.id) : (clientData.users[0]?.id || null),
+        },
+      }));
+      try {
+        localStorage.setItem(`${KEY_PREFIX}${selectedClient.id}`, JSON.stringify(clientData));
+      } catch {}
+    } catch (err) {
+      console.warn('[ComplianceStore] Erro ao recarregar dados do cliente:', err);
+    } finally {
+      setIsLoading(false);
+    }
+  }, [selectedClient?.id, selectedClient?.nome, selectedClient?.cnpj, user?.id]);
+
   const reset = useCallback(async () => {
     if (!selectedClient?.id) return;
     setIsLoading(true);
@@ -237,7 +264,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
 
   return (
     <StoreCtx.Provider value={{
-      state, setState, tenantId, clientId: tenantId || clientId, tenant, data, me, update, log, toast, toasts, reset, isLoading
+      state, setState, tenantId, clientId: tenantId || clientId, tenant, data, me, update, log, toast, toasts, reset, reload, isLoading
     }}>
       {children}
     </StoreCtx.Provider>
