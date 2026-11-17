@@ -1,0 +1,138 @@
+const pool = require('../config/database');
+const env = require('../config/env');
+const cryptoService = require('../services/cryptoService');
+const aiService = require('../services/aiService');
+
+async function loadConfigRow() {
+  const result = await pool.query('SELECT * FROM ai_config WHERE id = $1', ['default']);
+  return result.rows[0] || null;
+}
+
+async function getConfig(req, res) {
+  try {
+    const row = await loadConfigRow();
+    return res.json({
+      provider: row?.provider || env.ai.provider || 'openai',
+      model: row?.model || env.ai.model || '',
+      endpoint: row?.endpoint || env.ai.endpoint || '',
+      temperature: row?.temperature ?? 0.7,
+      max_tokens: row?.max_tokens ?? 4096,
+      custom_settings: row?.custom_settings || {},
+      hasApiKey: Boolean(row?.encrypted_api_key || env.ai.apiKey),
+    });
+  } catch (err) {
+    console.error('[AI:getConfig]', err);
+    return res.status(500).json({ error: 'Erro ao carregar configuração de IA.' });
+  }
+}
+
+async function saveConfig(req, res) {
+  try {
+    const { provider, model, apiKey, endpoint, temperature, max_tokens, custom_settings } = req.body || {};
+    if (!provider || !model) return res.status(400).json({ error: 'Provedor e modelo são obrigatórios.' });
+
+    const current = await loadConfigRow();
+    let encrypted = current?.encrypted_api_key || null;
+    let iv = current?.iv || null;
+    let authTag = current?.auth_tag || null;
+    if (apiKey) {
+      const enc = cryptoService.encryptText(String(apiKey));
+      encrypted = enc.encrypted;
+      iv = enc.iv;
+      authTag = enc.authTag;
+    }
+    if (!encrypted) return res.status(400).json({ error: 'Informe a chave de API.' });
+
+    await pool.query(
+      `INSERT INTO ai_config (id, provider, model, encrypted_api_key, iv, auth_tag, endpoint, temperature, max_tokens, custom_settings, updated_at)
+       VALUES ('default', $1, $2, $3, $4, $5, $6, $7, $8, $9, NOW())
+       ON CONFLICT (id) DO UPDATE SET
+         provider = EXCLUDED.provider,
+         model = EXCLUDED.model,
+         encrypted_api_key = EXCLUDED.encrypted_api_key,
+         iv = EXCLUDED.iv,
+         auth_tag = EXCLUDED.auth_tag,
+         endpoint = EXCLUDED.endpoint,
+         temperature = EXCLUDED.temperature,
+         max_tokens = EXCLUDED.max_tokens,
+         custom_settings = EXCLUDED.custom_settings,
+         updated_at = NOW()`,
+      [provider, model, encrypted, iv, authTag, endpoint || null, Number(temperature) || 0.7, Number(max_tokens) || 4096, JSON.stringify(custom_settings || {})]
+    );
+    return res.json({ success: true, message: 'Configuração de IA salva.' });
+  } catch (err) {
+    console.error('[AI:saveConfig]', err);
+    return res.status(500).json({ error: 'Erro ao salvar configuração de IA.' });
+  }
+}
+
+async function testConnection(req, res) {
+  try {
+    const { provider, model, apiKey, endpoint } = req.body || {};
+    const row = await loadConfigRow();
+    const effectiveProvider = provider || row?.provider || env.ai.provider || 'openai';
+    const effectiveModel = model || row?.model || env.ai.model;
+    if (!effectiveModel) return res.status(400).json({ error: 'Informe o modelo.' });
+
+    let effectiveKey = apiKey;
+    if (!effectiveKey) {
+      if (!row?.encrypted_api_key) return res.status(400).json({ error: 'Nenhuma chave de API configurada.' });
+      effectiveKey = cryptoService.decryptText(row.encrypted_api_key, row.iv, row.auth_tag);
+    }
+
+    const answer = await aiService.executarChamadaIa(
+      effectiveProvider,
+      effectiveModel,
+      effectiveKey,
+      endpoint || row?.endpoint || env.ai.endpoint,
+      'Responda apenas: conexão ok.',
+      'Você é um teste de conexão.',
+      0,
+      32
+    );
+    return res.json({ success: true, message: 'Conexão bem-sucedida.', resposta: answer });
+  } catch (err) {
+    console.error('[AI:test]', err);
+    return res.status(502).json({ error: err.message || 'Falha na conexão com o provedor de IA.' });
+  }
+}
+
+async function generate(req, res) {
+  try {
+    const { prompt, systemPrompt, temperature, maxTokens } = req.body || {};
+    if (!prompt || typeof prompt !== 'string' || !prompt.trim()) {
+      return res.status(400).json({ error: 'Prompt é obrigatório.' });
+    }
+    if (prompt.length > 50000) return res.status(400).json({ error: 'Prompt muito longo.' });
+
+    const row = await loadConfigRow();
+    if (!row?.encrypted_api_key && !env.ai.apiKey) {
+      return res.status(400).json({ error: 'Modelo de IA ainda não configurado.' });
+    }
+    const apiKey = row?.encrypted_api_key
+      ? cryptoService.decryptText(row.encrypted_api_key, row.iv, row.auth_tag)
+      : env.ai.apiKey;
+
+    const result = await aiService.executarChamadaIa(
+      row?.provider || env.ai.provider || 'openai',
+      row?.model || env.ai.model,
+      apiKey,
+      row?.endpoint || env.ai.endpoint,
+      prompt,
+      systemPrompt || '',
+      Number(temperature ?? row?.temperature) || 0.7,
+      Number(maxTokens ?? row?.max_tokens) || 4096
+    );
+    return res.json({
+      success: true,
+      result,
+      provider: row?.provider || env.ai.provider || 'openai',
+      model: row?.model || env.ai.model,
+    });
+  } catch (err) {
+    console.error('[AI:generate]', err);
+    return res.status(502).json({ error: err.message || 'Falha ao gerar resposta com IA.' });
+  }
+}
+
+module.exports = { getConfig, saveConfig, testConnection, generate };

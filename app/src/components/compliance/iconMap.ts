@@ -1,0 +1,5 @@
+// Gerado automaticamente: ícones referenciados por nome no app.
+import { Activity, ArrowDown, ArrowUp, Award, BarChart3, BookOpen, Briefcase, Building2, CalendarDays, Camera, Check, Circle, CircleHelp, ClipboardCheck, ClipboardList, FileCheck, FileText, Flag, GitBranch, GraduationCap, Headphones, Info, Layers, LayoutGrid, Library, ListChecks, Lock, Mail, MessageSquare, MessageSquareWarning, Monitor, Server, Settings, Shield, ShieldAlert, ShieldCheck, SlidersHorizontal, Trash2, TrendingUp, TriangleAlert, Truck, Upload, UserCheck, Users } from 'lucide-react';
+import type { LucideIcon } from 'lucide-react';
+
+export const ICONS: Record<string, LucideIcon> = { Activity, ArrowDown, ArrowUp, Award, BarChart3, BookOpen, Briefcase, Building2, CalendarDays, Camera, Check, Circle, CircleHelp, ClipboardCheck, ClipboardList, FileCheck, FileText, Flag, GitBranch, GraduationCap, Headphones, Info, Layers, LayoutGrid, Library, ListChecks, Lock, Mail, MessageSquare, MessageSquareWarning, Monitor, Server, Settings, Shield, ShieldAlert, ShieldCheck, SlidersHorizontal, Trash2, TrendingUp, TriangleAlert, Truck, Upload, UserCheck, Users };

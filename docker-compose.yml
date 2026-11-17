@@ -1,0 +1,91 @@
+name: compliance
+
+services:
+  compliance-db:
+    image: postgres:16-alpine
+    container_name: compliance-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-compliance}
+      POSTGRES_USER: ${POSTGRES_USER:-compliance}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    volumes:
+      - compliance_pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - n8n_default
+
+  compliance-api:
+    build: ./api
+    container_name: compliance-api
+    restart: unless-stopped
+    depends_on:
+      compliance-db:
+        condition: service_healthy
+    volumes:
+      - ./api:/app
+      - /app/node_modules
+      - ${STORAGE_HOST_PATH:-./storage}:${STORAGE_LOCAL_PATH:-/var/lib/compliance/storage}
+    env_file:
+      - .env
+    dns:
+      - 1.1.1.1
+      - 8.8.8.8
+    networks:
+      - n8n_default
+
+  compliance-site:
+    build: ./app
+    container_name: compliance-site
+    restart: unless-stopped
+    depends_on:
+      compliance-api:
+        condition: service_started
+    volumes:
+      - ./nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    labels:
+      - traefik.enable=true
+      - traefik.docker.network=n8n_default
+      - traefik.http.routers.compliance-site.rule=Host(`compliance.logan.com.br`)
+      - traefik.http.routers.compliance-site.entrypoints=web,websecure
+      - traefik.http.routers.compliance-site.tls=true
+      - traefik.http.routers.compliance-site.tls.certresolver=mytlschallenge
+      - traefik.http.routers.compliance-site.priority=20
+      - traefik.http.services.compliance-site.loadbalancer.server.port=80
+    networks:
+      - n8n_default
+
+  compliance-docling:
+    build: ./docling-service
+    container_name: compliance-docling
+    restart: unless-stopped
+    environment:
+      DOCLING_FAST_PDF_TEXT: ${DOCLING_FAST_PDF_TEXT:-true}
+      DOCLING_OCR_ENABLED: ${DOCLING_OCR_ENABLED:-true}
+      DOCLING_TABLE_STRUCTURE: ${DOCLING_TABLE_STRUCTURE:-false}
+      DOCLING_MAX_PAGES: ${DOCLING_MAX_PAGES:-80}
+      OMP_NUM_THREADS: "2"
+      MKL_NUM_THREADS: "2"
+      TORCH_NUM_THREADS: "2"
+    volumes:
+      - compliance_docling_cache:/root/.cache/docling
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 120s
+    networks:
+      - n8n_default
+
+networks:
+  n8n_default:
+    external: true
+
+volumes:
+  compliance_pg_data:
+  compliance_docling_cache:

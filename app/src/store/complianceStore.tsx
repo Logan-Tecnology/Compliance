@@ -1,0 +1,349 @@
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import { createSeed, loganTenant } from '@/data/compliance/seed';
+import type { AppState, TenantData, User, Tenant } from '@/types/compliance';
+import { NORMS } from '@/data/compliance/norms';
+import { useActiveClient } from '@/store/ActiveClientContext';
+import { useAuth } from '@/store/AuthContext';
+import { complianceService } from '@/services/complianceService';
+
+const KEY_PREFIX = 'logan-compliance-client-';
+
+interface Toast { id: number; msg: string; kind: 'success' | 'error' | 'info'; }
+
+interface Ctx {
+  state: AppState;
+  setState: React.Dispatch<React.SetStateAction<AppState>>;
+  tenantId: string | null;
+  clientId: string;
+  tenant: Tenant | null;
+  data: TenantData | null;
+  me: { name: string; email: string; role: string; userId: string | null; isPartner: boolean };
+  update: (fn: (d: TenantData) => void) => void;
+  log: (module: string, action: string, ref?: string) => void;
+  toast: (msg: string, kind?: Toast['kind']) => void;
+  toasts: Toast[];
+  reset: () => void;
+  isLoading: boolean;
+}
+
+const StoreCtx = createContext<Ctx>(null as unknown as Ctx);
+
+export const uid = (p = 'id') => `${p}-${Math.random().toString(36).slice(2, 9)}`;
+
+const ARRAY_KEYS = [
+  'activeNorms', 'departments', 'users', 'delegations', 'sgiItems', 'privacy', 'docTypes',
+  'evidenceModels', 'approvalFlows', 'audits', 'documents', 'trainings', 'tasks', 'complaints',
+  'improvements', 'suppliers', 'interestedParties', 'actionPlans', 'log', 'notifications',
+  'journey', 'kpis', 'emailTemplates',
+];
+
+function normalizeClientData(input: TenantData | null | undefined, name?: string, cnpj?: string): TenantData {
+  const defaults = loganTenant(name, cnpj);
+  if (!input) return defaults;
+  const merged: any = { ...defaults, ...input };
+  merged.company = {
+    ...defaults.company,
+    ...(input.company || {}),
+    whiteLabel: { ...defaults.company.whiteLabel, ...(input.company?.whiteLabel || {}) },
+    smtp: { ...defaults.company.smtp, ...(input.company?.smtp || {}) },
+    elaborator: { ...defaults.company.elaborator, ...(input.company?.elaborator || {}) },
+    approver: { ...defaults.company.approver, ...(input.company?.approver || {}) },
+    alerts: Array.isArray(input.company?.alerts) && input.company.alerts.length ? input.company.alerts : defaults.company.alerts,
+  };
+  for (const key of ARRAY_KEYS) {
+    if (!Array.isArray(merged[key])) merged[key] = (defaults as any)[key];
+  }
+  merged.docTypes = (merged.docTypes?.length ? merged.docTypes : defaults.docTypes).map((dt: any) => ({
+    ...dt,
+    sections: Array.isArray(dt.sections) && dt.sections.length ? dt.sections : defaults.docTypes[0].sections,
+  }));
+  return merged as TenantData;
+}
+
+export function StoreProvider({ children }: { children: React.ReactNode }) {
+  const { selectedClient } = useActiveClient();
+  const { user } = useAuth();
+  const clientId = selectedClient?.id ?? 'default';
+
+  const [state, setState] = useState<AppState>(() => {
+    const s = createSeed();
+    const defaultData = loganTenant(selectedClient?.nome);
+    s.data[clientId] = defaultData;
+    s.session = {
+      kind: 'user' as const,
+      accountId: null,
+      tenantId: clientId,
+      userId: user?.id ? String(user.id) : null,
+      impersonating: false,
+    };
+    return s;
+  });
+
+  const [isLoading, setIsLoading] = useState(false);
+  const [toasts, setToasts] = useState<Toast[]>([]);
+  const saveTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  // Carregar dados da API ao trocar de cliente
+  useEffect(() => {
+    let cancelled = false;
+
+    async function loadClientData() {
+      if (!selectedClient?.id) return;
+      setIsLoading(true);
+
+      try {
+        const res = await complianceService.getState(selectedClient.id);
+        if (cancelled) return;
+
+        let clientData: TenantData;
+        if (res?.data && Object.keys(res.data).length > 0) {
+          clientData = normalizeClientData(res.data, selectedClient.nome, selectedClient.cnpj || undefined);
+          try {
+            localStorage.setItem(`${KEY_PREFIX}${selectedClient.id}`, JSON.stringify(clientData));
+          } catch {}
+        } else {
+          clientData = normalizeClientData(null, selectedClient.nome, selectedClient.cnpj || undefined);
+          complianceService.saveState(selectedClient.id, clientData).catch(() => {});
+        }
+
+        setState(s => ({
+          ...s,
+          data: { ...s.data, [selectedClient.id]: clientData },
+          session: {
+            ...s.session,
+            tenantId: selectedClient.id,
+            userId: user?.id ? String(user.id) : (clientData.users[0]?.id || null),
+          },
+        }));
+      } catch (err) {
+        console.warn('[ComplianceStore] Erro ao carregar da API, verificando cache local:', err);
+        const local = localStorage.getItem(`${KEY_PREFIX}${selectedClient.id}`);
+        let fallback = normalizeClientData(null, selectedClient.nome, selectedClient.cnpj || undefined);
+        if (local) {
+          try {
+            const parsed = JSON.parse(local);
+            // Rejeitar cache antigo que contenha usuários mockados legados
+            if (parsed && Array.isArray(parsed.users) && !parsed.users.some((u: { id?: string }) => u.id === 'u-andre' || u.id === 'u-andrecosta')) {
+              fallback = normalizeClientData(parsed, selectedClient.nome, selectedClient.cnpj || undefined);
+            } else {
+              localStorage.removeItem(`${KEY_PREFIX}${selectedClient.id}`);
+            }
+          } catch {}
+        }
+        setState(s => ({
+          ...s,
+          data: { ...s.data, [selectedClient.id]: fallback },
+          session: { ...s.session, tenantId: selectedClient.id, userId: user?.id ? String(user.id) : null },
+        }));
+      } finally {
+        if (!cancelled) setIsLoading(false);
+      }
+    }
+
+    loadClientData();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedClient?.id, selectedClient?.nome, user?.id]);
+
+  const tenantId = selectedClient?.id || state.session.tenantId || clientId;
+  const data = state.data[tenantId] ?? loganTenant(selectedClient?.nome, selectedClient?.cnpj || undefined);
+  const tenant: Tenant | null = useMemo(() => ({
+    id: tenantId,
+    name: selectedClient?.nome || 'Logan Compliance',
+    status: 'Ativo',
+    plan: 'Enterprise',
+    price: 0,
+    lastAccess: new Date().toISOString(),
+  }), [tenantId, selectedClient?.nome]);
+
+  const me = useMemo(() => {
+    const roleName = user?.role === 'ADMIN' ? 'Administrador' : (user?.role === 'GESTOR' ? 'Gestor' : (user?.role === 'AUDITOR' ? 'Auditor' : 'Usuário'));
+    return {
+      name: user?.full_name || 'Usuário',
+      email: user?.email || '',
+      role: roleName,
+      userId: user?.id ? String(user.id) : null,
+      isPartner: false,
+    };
+  }, [user]);
+
+  const toast = useCallback((msg: string, kind: Toast['kind'] = 'success') => {
+    const id = Date.now() + Math.random();
+    setToasts(t => [...t, { id, msg, kind }]);
+    setTimeout(() => setToasts(t => t.filter(x => x.id !== id)), 3200);
+  }, []);
+
+  const update = useCallback((fn: (d: TenantData) => void) => {
+    setState(s => {
+      const tid = selectedClient?.id || s.session.tenantId || clientId;
+      if (!tid) return s;
+      const current = s.data[tid] || loganTenant(selectedClient?.nome, selectedClient?.cnpj || undefined);
+      const copy: TenantData = structuredClone(current);
+      fn(copy);
+
+      // Salvar no localStorage de imediato
+      try {
+        localStorage.setItem(`${KEY_PREFIX}${tid}`, JSON.stringify(copy));
+      } catch {}
+
+      // Agendar persistência na API com debounce de 800ms
+      if (saveTimeoutRef.current) clearTimeout(saveTimeoutRef.current);
+      saveTimeoutRef.current = setTimeout(() => {
+        complianceService.saveState(tid, copy).catch(e => {
+          console.warn('[ComplianceStore] Erro ao sincronizar com backend:', e);
+        });
+      }, 800);
+
+      return { ...s, data: { ...s.data, [tid]: copy } };
+    });
+  }, [selectedClient?.id, selectedClient?.nome, selectedClient?.cnpj, clientId]);
+
+  const log = useCallback((module: string, action: string, ref = '') => {
+    update(d => {
+      d.log.unshift({
+        id: uid('l'),
+        at: new Date().toISOString(),
+        userName: me.name,
+        userEmail: me.email,
+        module,
+        action,
+        ref: ref || `#${Math.floor(Math.random() * 900 + 100)}`
+      });
+    });
+  }, [update, me]);
+
+  const reset = useCallback(async () => {
+    if (!selectedClient?.id) return;
+    setIsLoading(true);
+    try {
+      const res = await complianceService.resetState(selectedClient.id);
+      const fresh = res?.data || loganTenant(selectedClient.nome);
+      setState(s => ({
+        ...s,
+        data: { ...s.data, [selectedClient.id]: fresh },
+      }));
+      try {
+        localStorage.setItem(`${KEY_PREFIX}${selectedClient.id}`, JSON.stringify(fresh));
+      } catch {}
+      toast('Dados restaurados com base no banco de dados.', 'info');
+    } catch {
+      toast('Erro ao resetar dados.', 'error');
+    } finally {
+      setIsLoading(false);
+    }
+  }, [selectedClient?.id, selectedClient?.nome, toast]);
+
+  return (
+    <StoreCtx.Provider value={{
+      state, setState, tenantId, clientId: tenantId || clientId, tenant, data, me, update, log, toast, toasts, reset, isLoading
+    }}>
+      {children}
+    </StoreCtx.Provider>
+  );
+}
+
+export const useStore = () => useContext(StoreCtx);
+export const useData = () => {
+  const s = useContext(StoreCtx);
+  return s.data!;
+};
+
+// ---------- selectors / helpers ----------
+export const activeUsers = (d: TenantData) => d.users.filter(u => u.status === 'ativo');
+export const userById = (d: TenantData, id: string | null | undefined): User | undefined => (id ? d.users.find(u => u.id === id) : undefined);
+export const activeNormDefs = (d: TenantData) => NORMS.filter(n => d.activeNorms.includes(n.id));
+
+export function journeyStats(d: TenantData) {
+  const steps = d.journey;
+  const total = steps.reduce((a, s) => a + s.checklist.length, 0);
+  const done = steps.reduce((a, s) => a + s.checklist.filter(c => c.done).length, 0);
+  const completed = steps.filter(s => s.completed).length;
+  const pct = total ? Math.round((done / total) * 100) : 0;
+  const current = steps.find(s => !s.completed)?.id ?? 6;
+  const stepStatus = (i: number) => {
+    const s = steps[i];
+    if (s.completed) return 'Concluído';
+    const prevDone = i === 0 || steps[i - 1].completed || s.checklist.some(c => c.done);
+    if (s.checklist.some(c => c.done) || prevDone) return 'Em andamento';
+    return 'Pendente';
+  };
+  const statuses = steps.map((_, i) => stepStatus(i));
+  return {
+    total, done, pct, completed, current,
+    certPct: Math.round((completed / steps.length) * 100),
+    statuses,
+    concluidos: statuses.filter(s => s === 'Concluído').length,
+    andamento: statuses.filter(s => s === 'Em andamento').length,
+    pendentes: statuses.filter(s => s === 'Pendente').length,
+    bloqueados: d.departments.length === 0 ? 1 : d.activeNorms.length === 0 ? 1 : (d.approvalFlows.every(f => f.steps.length === 0) ? 1 : 0),
+  };
+}
+
+export function delegationStats(d: TenantData) {
+  const items = d.delegations.filter(x => d.activeNorms.includes(x.normId));
+  const total = items.length;
+  const semDono = items.filter(x => !x.ownerId).length;
+  const andamento = items.filter(x => x.ownerId && ['delegado', 'andamento', 'aguardando'].includes(x.status)).length;
+  const concluidos = items.filter(x => ['entregue', 'aprovado'].includes(x.status)).length;
+  return { items, total, semDono, andamento, concluidos };
+}
+
+export function sgiStats(d: TenantData) {
+  const items = d.sgiItems;
+  return {
+    total: items.length,
+    ok: items.filter(i => ['entregue', 'aprovado'].includes(i.status)).length,
+    andamento: items.filter(i => ['delegado', 'andamento'].includes(i.status)).length,
+    atrasados: items.filter(i => i.ownerId && !['entregue', 'aprovado'].includes(i.status) && i.status === 'aguardando').length,
+    semDono: items.filter(i => !i.ownerId).length,
+  };
+}
+
+export function normConformity(d: TenantData, normId: number) {
+  const items = d.delegations.filter(x => x.normId === normId);
+  if (!items.length) return 0;
+  const ok = items.filter(x => ['entregue', 'aprovado'].includes(x.status)).length;
+  const deleg = items.filter(x => x.ownerId).length;
+  return Math.round(((ok + deleg * 0.5) / items.length) * 100);
+}
+
+export function overallConformity(d: TenantData) {
+  const norms = d.activeNorms;
+  if (!norms.length) return 0;
+  return Math.round(norms.reduce((a, n) => a + normConformity(d, n), 0) / norms.length);
+}
+
+export function isOverdue(due: string | null | undefined) {
+  if (!due) return false;
+  return new Date(due + 'T23:59:59') < new Date();
+}
+export function daysLate(due: string | null | undefined) {
+  if (!due) return 0;
+  return Math.max(0, Math.floor((Date.now() - new Date(due + 'T00:00:00').getTime()) / 86400000));
+}
+
+export const fmtDate = (s: string | null | undefined) => {
+  if (!s) return '—';
+  const d = new Date(s.length === 10 ? s + 'T12:00:00' : s);
+  return d.toLocaleDateString('pt-BR');
+};
+export const fmtDateTime = (s: string) => {
+  const d = new Date(s);
+  return `${d.toLocaleDateString('pt-BR')}, ${d.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })}`;
+};
+export const fmtLong = (s: string | null | undefined) => {
+  if (!s) return '—';
+  const d = new Date(s.length === 10 ? s + 'T12:00:00' : s);
+  const diff = Math.floor((Date.now() - d.getTime()) / 86400000);
+  if (diff >= 0 && diff <= 6) return diff === 0 ? 'Hoje' : `Há ${diff} dias`;
+  return d.toLocaleDateString('pt-BR', { day: 'numeric', month: 'short', year: 'numeric' }).replace('.', '.');
+};
+export const brl = (n: number) => n.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
+export const todayISO = () => new Date().toISOString().slice(0, 10);
+export const addDays = (iso: string, days: number) => {
+  const d = new Date(iso + 'T12:00:00');
+  d.setDate(d.getDate() + days);
+  return d.toISOString().slice(0, 10);
+};
