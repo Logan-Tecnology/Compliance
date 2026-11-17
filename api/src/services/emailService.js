@@ -47,6 +47,7 @@ async function sendGenericEmail({ to, subject, html, text, from, customSmtp = nu
     html: html || text || '',
   });
 
+  console.log(`[EMAIL] enviado provider=smtp to=${to} subject="${subject}" messageId=${info.messageId}`);
   return { sent: true, messageId: info.messageId, provider: 'smtp' };
 }
 
