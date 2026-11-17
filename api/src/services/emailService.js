@@ -115,6 +115,52 @@ async function sendPasswordResetEmail(to, resetUrl, userName = 'Usuário') {
   }
 }
 
+
+/**
+ * Envia o e-mail de convite para um novo colaborador definir a senha e acessar o SGI.
+ */
+async function sendInviteEmail(to, inviteUrl, { companyName, role, inviterName } = {}) {
+  const empresa = escapeHtml(companyName || 'sua empresa');
+  const papel = escapeHtml(role || 'Usuário');
+  const convidadoPor = escapeHtml(inviterName || 'Administrador');
+  const textBody = `Olá,\n\n${convidadoPor} convidou você para participar do SGI de ${empresa} no Logan Compliance, com o papel ${papel}.\n\nPara definir sua senha e acessar a plataforma, use o link abaixo:\n${inviteUrl}\n\nO link é válido por 7 dias e só pode ser utilizado uma única vez.\n\nAtenciosamente,\nEquipe Logan Technology`;
+
+  const htmlBody = `
+    <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 24px; border: 1px solid #e2e8f0; border-radius: 12px; background-color: #ffffff;">
+      <div style="text-align: center; margin-bottom: 24px;">
+        <h2 style="color: #4338ca; margin: 0; font-size: 20px;">Logan Compliance</h2>
+        <p style="color: #64748b; font-size: 13px; margin-top: 4px;">Convite para o Sistema de Gestão</p>
+      </div>
+      <p style="color: #334155; font-size: 14px;">Olá,</p>
+      <p style="color: #334155; font-size: 14px; line-height: 1.5;">
+        <strong>${convidadoPor}</strong> convidou você para participar do SGI de <strong>${empresa}</strong> com o papel <strong>${papel}</strong>.
+      </p>
+      <p style="color: #334155; font-size: 14px; line-height: 1.5;">Para definir sua senha e acessar a plataforma, clique no botão abaixo:</p>
+      <div style="text-align: center; margin: 28px 0;">
+        <a href="${inviteUrl}" style="background-color: #00afef; color: #ffffff; text-decoration: none; padding: 12px 24px; border-radius: 8px; font-weight: bold; font-size: 14px; display: inline-block;">
+          Definir Minha Senha
+        </a>
+      </div>
+      <p style="color: #64748b; font-size: 12px; line-height: 1.5;">
+        Ou copie e cole este link no navegador:<br/>
+        <a href="${inviteUrl}" style="color: #00afef; word-break: break-all;">${inviteUrl}</a>
+      </p>
+      <hr style="border: none; border-top: 1px solid #e2e8f0; margin: 24px 0;" />
+      <p style="color: #94a3b8; font-size: 11px; margin: 0;">
+        Este convite expira em 7 dias e só pode ser utilizado uma única vez.<br/>
+        Se você não esperava este convite, ignore este e-mail com segurança.
+      </p>
+    </div>
+  `;
+
+  return sendGenericEmail({
+    to,
+    subject: `[Logan Compliance] Convite para o SGI — ${empresa}`,
+    text: textBody,
+    html: htmlBody,
+  });
+}
+
 function escapeHtml(value) {
   return String(value ?? '').replace(/[&<>"']/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char]);
 }
@@ -140,6 +186,7 @@ async function sendTaskDeadlineAlert(to, { userName, taskCode, taskTitle, contra
 }
 
 module.exports = {
+  sendInviteEmail,
   sendPasswordResetEmail,
   sendTaskDeadlineAlert,
   sendGenericEmail,

@@ -46,6 +46,7 @@ function handleUpload(req, res, next) {
 router.get('/:clientId/state', authenticate, requireClientAccess(), complianceController.getState);
 router.put('/:clientId/state', authenticate, requireClientAccess(), complianceController.saveState);
 router.post('/:clientId/reset', authenticate, requireClientAccess(), complianceController.resetState);
+router.post('/:clientId/invite', authenticate, requireClientAccess(), verifyCsrf, complianceController.sendInvite);
 router.post('/:clientId/test-email', authenticate, requireClientAccess(), complianceController.testEmail);
 
 // Rotas de Storage R2 separadas por pastas de cada cliente

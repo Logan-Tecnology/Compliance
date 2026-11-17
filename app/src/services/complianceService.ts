@@ -29,6 +29,14 @@ export const complianceService = {
     return res.data.data;
   },
 
+  async sendInvite(clientId: string, payload: { email: string; full_name?: string; role?: string; deptIds?: string[] }): Promise<{ sent: boolean; user: { id: string; email: string; role: string } }> {
+    const res = await api.post<{ success: boolean; data: { sent: boolean; user: { id: string; email: string; role: string } } }>(
+      `/compliance/${clientId}/invite`,
+      payload
+    );
+    return res.data.data;
+  },
+
   async testEmail(clientId: string, to: string, customSmtp?: unknown): Promise<{ sent: boolean; messageId?: string }> {
     const res = await api.post<{ success: boolean; data: { sent: boolean; messageId?: string } }>(
       `/compliance/${clientId}/test-email`,

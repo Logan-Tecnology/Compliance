@@ -6,6 +6,7 @@ import { Badge, Button, Card, Confirm, cx, Field, Modal, PageHeader } from '@/co
 import type { Role, User } from '@/types/compliance';
 import { DEMO_PASSWORD } from '@/data/compliance/seed';
 import { useActiveClient } from '@/store/ActiveClientContext';
+import { complianceService } from '@/services/complianceService';
 
 const ROLES: Role[] = ['Administrador', 'Gestor', 'Usuário', 'Auditor'];
 const roleColor = (r: Role) => (r === 'Administrador' ? 'blue' : r === 'Gestor' ? 'green' : r === 'Auditor' ? 'red' : 'gray') as 'blue' | 'green' | 'red' | 'gray';
@@ -18,7 +19,7 @@ export { downloadCSV };
 
 export default function Users() {
   const d = useData();
-  const { update, log, toast, setState, state } = useStore();
+  const { update, log, toast, setState, state, reload } = useStore();
   const nav = useNavigate();
   const { selectedClient } = useActiveClient();
   const noClient = !selectedClient;
@@ -30,22 +31,32 @@ export default function Users() {
   const [toggle, setToggle] = useState<User | null>(null);
   const [cancel, setCancel] = useState<User | null>(null);
   const [impersonate, setImpersonate] = useState<User | null>(null);
+  const [inviting, setInviting] = useState(false);
 
   const members = d.users.filter(u => u.status !== 'convite');
   const invites = d.users.filter(u => u.status === 'convite');
   const list = [...d.users].filter(u => tab === 'all' || (tab === 'users' ? u.status !== 'convite' : u.status === 'convite')).sort((a, b) => (a.email.split('@')[0]).localeCompare(b.email.split('@')[0]));
   const expired = (u: User) => !!u.inviteExpires && u.inviteExpires < todayISO();
 
-  const sendInvite = () => {
-    if (!invite) return;
+  const sendInvite = async () => {
+    if (!invite || inviting) return;
     const email = invite.email.trim().toLowerCase();
-    if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) { toast('Informe um e-mail válido', 'error'); return; }
+    if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) { toast('Informe um e-mail inválido', 'error'); return; }
     if (d.users.some(u => u.email.toLowerCase() === email)) { toast('Já existe um usuário ou convite com este e-mail', 'error'); return; }
-    update(x => {
-      x.users.push({ id: uid('u'), name: email.split('@')[0], email, role: invite.role, deptIds: invite.deptIds, status: 'convite', createdAt: todayISO(), lastActivity: todayISO(), inviteExpires: addDays(todayISO(), 7), password: DEMO_PASSWORD });
-      x.firstSteps[3].done = true;
-    });
-    log('Usuário', 'Usuário convidado'); toast(`Convite enviado para ${email}`); setInvite(null);
+    if (!selectedClient?.id) { toast('Crie ou selecione uma empresa antes de convidar usuários', 'error'); return; }
+    setInviting(true);
+    try {
+      await complianceService.sendInvite(selectedClient.id, { email, full_name: email.split('@')[0], role: invite.role, deptIds: invite.deptIds });
+      await reload();
+      log('Usuário', `Convite enviado para ${email}`);
+      toast(`Convite enviado para ${email}`);
+      setInvite(null);
+    } catch (err: unknown) {
+      const message = (err as { response?: { data?: { error?: string } } })?.response?.data?.error || 'Falha ao enviar o convite por e-mail';
+      toast(message, 'error');
+    } finally {
+      setInviting(false);
+    }
   };
 
   const importCSV = async (f: File) => {
@@ -141,7 +152,7 @@ export default function Users() {
       </div>
 
       <Modal open={!!invite} onClose={() => setInvite(null)} title="Convidar Usuário"
-        footer={<><Button variant="outline" onClick={() => setInvite(null)}>Cancelar</Button><Button disabled={!invite?.email.trim()} onClick={sendInvite}><Mail className="h-4 w-4" />Enviar convite</Button></>}>
+        footer={<><Button variant="outline" onClick={() => setInvite(null)}>Cancelar</Button><Button disabled={!invite?.email.trim() || inviting} loading={inviting} onClick={sendInvite}><Mail className="h-4 w-4" />Enviar convite</Button></>}>
         {invite && <div className="space-y-4">
           <Field label="E-mail" required><input autoFocus type="email" className="input" value={invite.email} onChange={e => setInvite({ ...invite, email: e.target.value })} placeholder="colaborador@empresa.com.br" /></Field>
           <Field label="Papel" hint="Administrador: acesso total · Gestor: documentos, delegações e auditorias · Usuário: portal do colaborador · Auditor: somente auditorias atribuídas">

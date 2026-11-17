@@ -1,8 +1,11 @@
+const crypto = require('crypto');
+const pool = require('../config/database');
 const complianceService = require('../services/complianceService');
 const storageService = require('../services/storageService');
 const emailService = require('../services/emailService');
 const env = require('../config/env');
 const { sendSuccess, sendError } = require('../middlewares/validate');
+const { hashPassword, generateToken, hashToken } = require('../middlewares/auth');
 const { createReadStream } = require('fs');
 
 function s3Commands() { return require('@aws-sdk/client-s3'); }
@@ -75,6 +78,82 @@ async function resetState(req, res) {
   } catch (err) {
     console.error('[ComplianceController:resetState]', err);
     return sendError(res, 'Erro ao restaurar estado de compliance.', 500, err.message);
+  }
+}
+
+
+async function sendInvite(req, res) {
+  try {
+    const { clientId } = req.params;
+    const email = String(req.body?.email || '').trim().toLowerCase();
+    const fullName = String(req.body?.full_name || '').trim() || email.split('@')[0];
+    const roleLabel = String(req.body?.role || 'Usuário');
+    const roleMap = {
+      'Administrador': 'ADMIN',
+      'Gestor': 'GESTOR',
+      'Auditor': 'AUDITOR',
+      'Usuário': 'USER',
+      'Usuario': 'USER',
+      ADMIN: 'ADMIN',
+      GESTOR: 'GESTOR',
+      AUDITOR: 'AUDITOR',
+      USER: 'USER',
+    };
+    const role = roleMap[roleLabel] || 'USER';
+
+    if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) {
+      return sendError(res, 'Informe um e-mail válido.', 400);
+    }
+
+    const clientRes = await pool.query('SELECT id, nome FROM clients WHERE id = $1', [clientId]);
+    if (!clientRes.rows.length) return sendError(res, 'Cliente não encontrado.', 404);
+    const companyName = clientRes.rows[0].nome;
+
+    const existing = await pool.query('SELECT id FROM users WHERE LOWER(email) = LOWER($1) LIMIT 1', [email]);
+    if (existing.rows.length) {
+      return sendError(res, 'Já existe um usuário com este e-mail.', 409);
+    }
+
+    const randomPassword = `${crypto.randomBytes(24).toString('hex')}Aa1!`;
+    const userRes = await pool.query(
+      `INSERT INTO users (full_name, email, password_hash, role, is_active)
+       VALUES ($1, $2, $3, $4, true)
+       RETURNING id, full_name, email, role`,
+      [fullName, email, await hashPassword(randomPassword), role]
+    );
+    const user = userRes.rows[0];
+
+    await pool.query(
+      'INSERT INTO user_clients (user_id, client_id) VALUES ($1, $2) ON CONFLICT DO NOTHING',
+      [user.id, clientId]
+    );
+
+    const token = generateToken();
+    const tokenRes = await pool.query(
+      `INSERT INTO password_reset_tokens (user_id, token_hash, expires_at)
+       VALUES ($1, $2, NOW() + interval '7 days')
+       RETURNING id`,
+      [user.id, hashToken(token)]
+    );
+
+    const inviteUrl = `${env.appUrl}/reset-password?token=${encodeURIComponent(token)}`;
+    try {
+      await emailService.sendInviteEmail(email, inviteUrl, {
+        companyName,
+        role: roleLabel,
+        inviterName: req.user?.full_name || 'Administrador',
+      });
+    } catch (mailErr) {
+      await pool.query('DELETE FROM password_reset_tokens WHERE id = $1', [tokenRes.rows[0].id]).catch(() => {});
+      await pool.query('DELETE FROM users WHERE id = $1', [user.id]).catch(() => {});
+      console.error('[ComplianceController:sendInvite:email]', mailErr.message);
+      return sendError(res, 'Não foi possível enviar o e-mail do convite. Verifique a configuração de e-mail.', 502, mailErr.message);
+    }
+
+    return sendSuccess(res, { sent: true, user });
+  } catch (err) {
+    console.error('[ComplianceController:sendInvite]', err);
+    return sendError(res, 'Erro ao enviar convite.', 500, err.message);
   }
 }
 
@@ -308,6 +387,7 @@ async function testEmail(req, res) {
 module.exports = {
   getState,
   saveState,
+  sendInvite,
   resetState,
   uploadFile,
   getFile,
