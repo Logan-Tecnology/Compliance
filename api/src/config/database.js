@@ -3,9 +3,9 @@ const env = require('./env');
 
 const pool = new Pool({
   connectionString: env.database.url,
-  max: 10,
+  max: parseInt(process.env.DB_POOL_MAX || '25', 10) || 25,
   idleTimeoutMillis: 30000,
-  connectionTimeoutMillis: 10000,
+  connectionTimeoutMillis: 5000,
   statement_timeout: 30000,
 });
 

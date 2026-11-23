@@ -3,6 +3,7 @@ const env = require('../config/env');
 const emailService = require('../services/emailService');
 const auditService = require('../services/auditService');
 const {
+  isValidUuid,
   hashPassword,
   comparePassword,
   validatePasswordStrength,
@@ -10,10 +11,18 @@ const {
   hashToken,
   setSessionCookie,
   clearSessionCookie,
+  createLoginFailureGuard,
 } = require('../middlewares/auth');
 
-// Hash dummy (bcrypt 12 rounds) usado para uniformizar o tempo de resposta em logins inválidos.
 const DUMMY_PASSWORD_HASH = '$2a$12$C6UzMDM.H6dfI/f/IKcEeO7H5j.0uI8pA7e7v6j.0uI8pA7e7v6jK';
+const MAX_CONCURRENT_SESSIONS = 10;
+const loginGuard = createLoginFailureGuard({ maxFailures: 5, windowMs: 15 * 60 * 1000 });
+
+function extractClientIp(req) {
+  const fwd = req.headers?.['x-forwarded-for'];
+  if (typeof fwd === 'string' && fwd.trim()) return fwd.split(',')[0].trim().slice(0, 64);
+  return String(req.ip || req.socket?.remoteAddress || 'anon').slice(0, 64);
+}
 
 function serializeUser(user) {
   return {
@@ -32,18 +41,36 @@ async function login(req, res) {
     return res.status(400).json({ error: 'E-mail e senha são obrigatórios.' });
   }
 
+  const normalizedEmail = String(email).trim().toLowerCase();
+  const clientIp = extractClientIp(req);
+  const lockStatus = loginGuard.isBlocked(normalizedEmail, clientIp);
+  if (lockStatus.blocked) {
+    await auditService.recordAudit({
+      req,
+      user: { email: normalizedEmail },
+      module: 'autenticacao',
+      action: 'login_locked',
+      status: 'denied',
+      metadata: { retryAfterSeconds: lockStatus.retryAfterSeconds },
+    });
+    return res.status(429).json({
+      error: 'Muitas tentativas incorretas para esta conta. Aguarde alguns minutos e tente novamente.',
+    });
+  }
+
   try {
     const result = await pool.query(
       `SELECT id, full_name, email, password_hash, role, position, is_active
        FROM users WHERE LOWER(email) = LOWER($1) LIMIT 1`,
-      [String(email).trim()]
+      [normalizedEmail]
     );
     const user = result.rows[0];
     if (!user || !user.is_active) {
       await comparePassword(String(password), DUMMY_PASSWORD_HASH).catch(() => {});
+      loginGuard.recordFailure(normalizedEmail, clientIp);
       await auditService.recordAudit({
         req,
-        user: user ? { id: user.id, full_name: user.full_name, email: user.email, role: user.role } : { email: String(email).trim().toLowerCase() },
+        user: user ? { id: user.id, full_name: user.full_name, email: user.email, role: user.role } : { email: normalizedEmail },
         module: 'autenticacao',
         action: 'login_failed',
         status: 'failed',
@@ -53,6 +80,7 @@ async function login(req, res) {
     }
     const valid = await comparePassword(String(password), user.password_hash);
     if (!valid) {
+      loginGuard.recordFailure(normalizedEmail, clientIp);
       await auditService.recordAudit({
         req,
         user: { id: user.id, full_name: user.full_name, email: user.email, role: user.role },
@@ -64,16 +92,35 @@ async function login(req, res) {
       return res.status(401).json({ error: 'E-mail ou senha incorretos.' });
     }
 
+    loginGuard.clearFailures(normalizedEmail, clientIp);
+
     const token = generateToken();
     const csrfToken = generateToken();
-    const maxAgeDays = rememberMe ? 30 : 1;
+    const keepSignedIn = Boolean(rememberMe);
+    const maxAgeDays = keepSignedIn ? 30 : 1;
+    // Idle timeout: 12 horas em sessão normal; 7 dias sem atividade em "Manter conectado"
+    const idleTimeoutMinutes = keepSignedIn ? 7 * 24 * 60 : 12 * 60;
+    const userAgent = String(req.get('user-agent') || '').slice(0, 512) || null;
+
     await pool.query(
-      `INSERT INTO sessions (user_id, token_hash, csrf_token, expires_at)
-       VALUES ($1, $2, $3, NOW() + ($4 || ' days')::interval)`,
-      [user.id, hashToken(token), csrfToken, maxAgeDays]
+      `INSERT INTO sessions (user_id, token_hash, csrf_token, expires_at, ip_address, user_agent, last_seen_at, idle_timeout_minutes)
+       VALUES ($1, $2, $3, NOW() + ($4 || ' days')::interval, $5, $6, NOW(), $7)`,
+      [user.id, hashToken(token), csrfToken, maxAgeDays, clientIp, userAgent, idleTimeoutMinutes]
     );
 
-    setSessionCookie(res, token, Boolean(rememberMe));
+    // Mantém no máximo MAX_CONCURRENT_SESSIONS sessões ativas por usuário (remove as mais antigas)
+    await pool.query(
+      `DELETE FROM sessions
+       WHERE id IN (
+         SELECT id FROM sessions
+         WHERE user_id = $1
+         ORDER BY last_seen_at DESC, created_at DESC
+         OFFSET $2
+       )`,
+      [user.id, MAX_CONCURRENT_SESSIONS]
+    ).catch(() => {});
+
+    setSessionCookie(res, token, keepSignedIn);
     const clients = await pool.query('SELECT client_id FROM user_clients WHERE user_id = $1', [user.id]);
     await auditService.recordAudit({
       req,
@@ -81,7 +128,7 @@ async function login(req, res) {
       user: { id: user.id, full_name: user.full_name, email: user.email, role: user.role },
       module: 'autenticacao',
       action: 'login_success',
-      metadata: { rememberMe: Boolean(rememberMe) },
+      metadata: { rememberMe: keepSignedIn },
     });
     return res.json({
       message: 'Login realizado com sucesso.',
@@ -99,6 +146,55 @@ async function me(req, res) {
     user: serializeUser(req.user),
     csrfToken: req.session.csrfToken,
   });
+}
+
+async function listSessions(req, res) {
+  try {
+    const result = await pool.query(
+      `SELECT id, ip_address, user_agent, created_at, last_seen_at, expires_at
+       FROM sessions
+       WHERE user_id = $1
+         AND expires_at > NOW()
+         AND last_seen_at > NOW() - (idle_timeout_minutes || ' minutes')::interval
+       ORDER BY last_seen_at DESC`,
+      [req.user.id]
+    );
+    return res.json({
+      success: true,
+      sessions: result.rows.map((row) => ({
+        ...row,
+        current: row.id === req.session.id,
+      })),
+    });
+  } catch (err) {
+    console.error('[AUTH:listSessions]', err);
+    return res.status(500).json({ error: 'Erro ao listar sessões ativas.' });
+  }
+}
+
+async function revokeSession(req, res) {
+  const { sessionId } = req.params;
+  if (!isValidUuid(sessionId)) return res.status(400).json({ error: 'Identificador de sessão inválido.' });
+  try {
+    const del = await pool.query(
+      'DELETE FROM sessions WHERE id = $1 AND user_id = $2',
+      [sessionId, req.user.id]
+    );
+    if (!del.rowCount) return res.status(404).json({ error: 'Sessão não encontrada.' });
+    if (sessionId === req.session.id) clearSessionCookie(res);
+    await auditService.recordAudit({
+      req,
+      clientId: req.user?.clients?.[0] || null,
+      module: 'autenticacao',
+      action: 'session_revoked',
+      resourceType: 'session',
+      resourceId: sessionId,
+    });
+    return res.json({ success: true, message: 'Sessão encerrada.' });
+  } catch (err) {
+    console.error('[AUTH:revokeSession]', err);
+    return res.status(500).json({ error: 'Erro ao encerrar sessão.' });
+  }
 }
 
 async function logout(req, res) {
@@ -168,6 +264,8 @@ async function forgotPassword(req, res) {
 
     const user = result.rows[0];
     const token = generateToken();
+    // Invalida links anteriores não utilizados antes de emitir um novo
+    await pool.query('UPDATE password_reset_tokens SET used_at = NOW() WHERE user_id = $1 AND used_at IS NULL', [user.id]);
     await pool.query(
       `INSERT INTO password_reset_tokens (user_id, token_hash, expires_at)
        VALUES ($1, $2, NOW() + interval '30 minutes')`,
@@ -176,6 +274,12 @@ async function forgotPassword(req, res) {
     const resetUrl = `${env.appUrl}/reset-password?token=${encodeURIComponent(token)}`;
     await emailService.sendPasswordResetEmail(user.email, resetUrl, user.full_name).catch((err) => {
       console.warn('[AUTH:forgotPassword:email]', err.message);
+    });
+    await auditService.recordAudit({
+      req,
+      user: { id: user.id, full_name: user.full_name, email: user.email },
+      module: 'autenticacao',
+      action: 'password_reset_requested',
     });
     return res.json(generic);
   } catch (err) {
@@ -195,7 +299,6 @@ async function resetPassword(req, res) {
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
-    // Consome o token de forma atômica para impedir reutilização concorrente (TOCTOU)
     const claimed = await client.query(
       `UPDATE password_reset_tokens
        SET used_at = NOW()
@@ -233,6 +336,8 @@ async function resetPassword(req, res) {
 module.exports = {
   login,
   me,
+  listSessions,
+  revokeSession,
   logout,
   changePassword,
   forgotPassword,

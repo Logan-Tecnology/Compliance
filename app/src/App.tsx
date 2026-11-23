@@ -1,4 +1,4 @@
-import { lazy, Suspense } from 'react';
+import { Component, lazy, Suspense, type ReactNode } from 'react';
 import { BrowserRouter, Navigate, Outlet, Route, Routes } from 'react-router-dom';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { Toaster } from 'sonner';
@@ -82,8 +82,43 @@ function NotFound() {
   );
 }
 
+class AppErrorBoundary extends Component<{ children: ReactNode }, { hasError: boolean }> {
+  state = { hasError: false };
+
+  static getDerivedStateFromError() {
+    return { hasError: true };
+  }
+
+  componentDidCatch(error: Error) {
+    console.error('[AppErrorBoundary]', error);
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div className="flex min-h-screen items-center justify-center bg-slate-50 p-6">
+          <div className="max-w-md rounded-2xl border border-slate-200 bg-white p-8 text-center shadow-lg">
+            <p className="text-xs font-bold uppercase tracking-widest text-rose-600">Erro inesperado</p>
+            <h1 className="mt-2 text-xl font-black text-slate-900">Algo deu errado nesta tela</h1>
+            <p className="mt-2 text-sm text-slate-500">Seus dados salvos no servidor estão protegidos. Recarregue a página para continuar.</p>
+            <button
+              type="button"
+              onClick={() => window.location.reload()}
+              className="mt-5 inline-flex rounded-xl bg-blue-700 px-4 py-2.5 text-xs font-bold text-white hover:bg-blue-800"
+            >
+              Recarregar aplicação
+            </button>
+          </div>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
 export default function App() {
   return (
+    <AppErrorBoundary>
     <QueryClientProvider client={queryClient}>
       <AuthProvider>
         <BrowserRouter>
@@ -160,5 +195,6 @@ export default function App() {
       </AuthProvider>
       <Toaster richColors position="top-right" />
     </QueryClientProvider>
+    </AppErrorBoundary>
   );
 }

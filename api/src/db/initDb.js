@@ -11,6 +11,7 @@ const MIGRATIONS = [
   '004_ai_config.sql',
   '005_client_smtp_config.sql',
   '006_governance_and_integrity.sql',
+  '007_scale_sessions_and_revisions.sql',
 ];
 
 async function ensureSchemaMigrationsTable(client) {
@@ -43,7 +44,7 @@ async function seedInitialAdmin(client) {
 async function cleanupExpiredTokens() {
   try {
     const [sessionsRes, resetsRes] = await Promise.all([
-      pool.query('DELETE FROM sessions WHERE expires_at < NOW()'),
+      pool.query(`DELETE FROM sessions WHERE expires_at < NOW() OR last_seen_at < NOW() - (idle_timeout_minutes || ' minutes')::interval`),
       pool.query(`DELETE FROM password_reset_tokens WHERE expires_at < NOW() - interval '7 days' OR (used_at IS NOT NULL AND used_at < NOW() - interval '7 days')`),
     ]);
     if (sessionsRes.rowCount > 0 || resetsRes.rowCount > 0) {

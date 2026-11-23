@@ -6,6 +6,7 @@ const crypto = require('crypto');
 const pool = require('../config/database');
 const { createAuthMiddleware, verifyCsrf, rateLimiter } = require('../middlewares/auth');
 const documentService = require('../services/documentService');
+const { validateUploadedFile } = require('../services/fileValidationService');
 
 const router = express.Router();
 const authenticate = createAuthMiddleware(pool);
@@ -51,6 +52,14 @@ router.post('/convert', authenticate, verifyCsrf, convertLimiter, handleConvertU
   const extension = req.file.originalname.split('.').pop()?.toLowerCase();
   if (!new Set(['pdf', 'doc', 'docx', 'txt']).has(extension)) {
     return res.status(415).json({ error: 'Formato não suportado. Use PDF, DOC, DOCX ou TXT.' });
+  }
+  const magic = await validateUploadedFile({
+    filename: req.file.originalname,
+    providedMimeType: req.file.mimetype,
+    filePath: req.file.path,
+  });
+  if (!magic.valid) {
+    return res.status(415).json({ error: magic.error });
   }
   try {
     const buffer = await fs.readFile(req.file.path);

@@ -1,3 +1,4 @@
+const crypto = require('crypto');
 const pool = require('../config/database');
 const smtpConfigService = require('./smtpConfigService');
 const { normalizeRole } = require('../middlewares/clientAccess');
@@ -14,7 +15,7 @@ const DEFAULT_DOC_SECTIONS = [
   { name: 'Assinaturas de Aprovação', on: true },
 ];
 
-// Escopos permitidos de escrita por papel (RBAC server-side)
+const MAX_INLINE_LOG_ENTRIES = 500;
 const AUDITOR_ALLOWED_KEYS = new Set(['audits', 'actionPlans', 'notifications', 'log']);
 const USER_ALLOWED_KEYS = new Set(['tasks', 'trainings', 'delegations', 'sgiItems', 'complaints', 'notifications', 'log']);
 
@@ -28,6 +29,19 @@ function httpError(message, status, code = 'FORBIDDEN', details = null) {
 
 function stableJson(value) {
   return JSON.stringify(value === undefined ? null : value);
+}
+
+function hashSectionValue(value) {
+  return crypto.createHash('sha256').update(stableJson(value)).digest('hex').slice(0, 24);
+}
+
+function computeSectionHashes(data) {
+  const hashes = {};
+  if (!data || typeof data !== 'object') return hashes;
+  for (const key of Object.keys(data)) {
+    hashes[key] = hashSectionValue(data[key]);
+  }
+  return hashes;
 }
 
 async function scrubSensitiveFieldsFromState(clientId, data) {
@@ -55,8 +69,10 @@ async function scrubSensitiveFieldsFromState(clientId, data) {
 }
 
 /**
- * Filtra/redige dados confidenciais antes de retornar o estado ao navegador
- * conforme o papel do usuário autenticado.
+ * Filtra/redige dados confidenciais antes de retornar o estado ao navegador:
+ * - USER/AUDITOR não veem credenciais/host SMTP
+ * - USER comum não vê reclamações confidenciais de terceiros (salvo Dono do Processo)
+ * - USER comum não recebe o gabarito (`q.correct`) das questões de treinamento (impede fraude via DevTools)
  */
 function redactStateForRole(rawData, user) {
   if (!rawData || typeof rawData !== 'object') return rawData;
@@ -65,7 +81,6 @@ function redactStateForRole(rawData, user) {
 
   const clone = structuredClone(rawData);
 
-  // USER e AUDITOR não recebem detalhes internos de SMTP
   if (clone.company && clone.company.smtp) {
     clone.company.smtp = {
       enabled: Boolean(clone.company.smtp.enabled),
@@ -78,12 +93,21 @@ function redactStateForRole(rawData, user) {
     };
   }
 
-  // Colaborador comum (USER) não visualiza reclamações/denúncias confidenciais de terceiros,
-  // salvo se for o Dono do Processo designado.
   if (role === 'USER') {
     const isComplaintOwner = Boolean(clone.complaintConfig?.ownerId && String(clone.complaintConfig.ownerId) === String(user?.id));
     if (!isComplaintOwner && Array.isArray(clone.complaints)) {
       clone.complaints = [];
+    }
+    if (Array.isArray(clone.trainings)) {
+      clone.trainings = clone.trainings.map((t) => ({
+        ...t,
+        questions: Array.isArray(t.questions)
+          ? t.questions.map((q) => {
+              const { correct: _hiddenCorrect, ...safeQuestion } = q || {};
+              return safeQuestion;
+            })
+          : [],
+      }));
     }
   }
 
@@ -91,22 +115,23 @@ function redactStateForRole(rawData, user) {
 }
 
 /**
- * Aplica governança RBAC, proteção de histórico de auditoria e controle de aprovação documental (ISO §7.5)
- * antes de persistir `incomingData` sobre `existingData`.
+ * Aplica governança RBAC, proteção de histórico de auditoria e controle de aprovação documental (ISO §7.5).
+ * Extrai snapshots pesados de revisões documentais para gravação normalizada em `document_revisions`.
  */
 function enforceStateWriteGovernance({ existingData, incomingData, user }) {
   const role = normalizeRole(user?.role);
   const existing = existingData && typeof existingData === 'object' ? existingData : null;
   const next = structuredClone(incomingData);
+  const pendingRevisions = [];
 
   if (!existing) {
     if (role !== 'ADMIN' && role !== 'GESTOR') {
       throw httpError('Apenas administradores e gestores podem inicializar o estado do SGI.', 403, 'ROLE_FORBIDDEN');
     }
-    return { merged: next, changedKeys: Object.keys(next) };
+    return { merged: next, changedKeys: Object.keys(next), pendingRevisions };
   }
 
-  // Preserva campos redigidos no GET para que um salvamento legítimo de USER/AUDITOR não apague dados ocultos
+  // Preserva campos redigidos no GET para que salvamentos de USER/AUDITOR não apaguem dados ocultos
   if (role === 'USER' || role === 'AUDITOR') {
     if (existing.company?.smtp && next.company) {
       next.company.smtp = structuredClone(existing.company.smtp);
@@ -115,15 +140,22 @@ function enforceStateWriteGovernance({ existingData, incomingData, user }) {
   if (role === 'USER') {
     const isComplaintOwner = Boolean(existing.complaintConfig?.ownerId && String(existing.complaintConfig.ownerId) === String(user?.id));
     if (!isComplaintOwner) {
-      // Colaborador comum só pode adicionar novas reclamações (nunca ler ou apagar existentes)
       const existingComplaints = Array.isArray(existing.complaints) ? existing.complaints : [];
       const existingIds = new Set(existingComplaints.map((c) => c?.id));
       const newOnes = (Array.isArray(next.complaints) ? next.complaints : []).filter((c) => c && !existingIds.has(c.id));
       next.complaints = [...newOnes, ...existingComplaints];
     }
+    // Restaura gabaritos ocultados em trainings.questions se USER enviar trainings
+    if (Array.isArray(existing.trainings) && Array.isArray(next.trainings)) {
+      const existingById = new Map(existing.trainings.map((t) => [t.id, t]));
+      next.trainings = next.trainings.map((t) => {
+        const prevT = existingById.get(t.id);
+        if (!prevT) return t;
+        return { ...t, questions: structuredClone(prevT.questions || []) };
+      });
+    }
   }
 
-  // Detecta todas as seções top-level alteradas
   const allKeys = new Set([...Object.keys(existing), ...Object.keys(next)]);
   const changedKeys = [];
   for (const key of allKeys) {
@@ -132,7 +164,6 @@ function enforceStateWriteGovernance({ existingData, incomingData, user }) {
     }
   }
 
-  // Enforce RBAC por papel nas seções alteradas
   if (role === 'AUDITOR') {
     const forbidden = changedKeys.filter((k) => !AUDITOR_ALLOWED_KEYS.has(k));
     if (forbidden.length > 0) {
@@ -155,15 +186,17 @@ function enforceStateWriteGovernance({ existingData, incomingData, user }) {
     }
   }
 
-  // Imutabilidade de data.log: impede remoção/adulteração de entradas já existentes
+  // Preserva histórico operacional no JSONB (mantendo no máximo os 500 mais recentes; trilha completa vive em audit_logs)
   if (Array.isArray(existing.log) && existing.log.length > 0) {
     const nextLog = Array.isArray(next.log) ? next.log : [];
     const nextIds = new Set(nextLog.map((entry) => entry?.id).filter(Boolean));
     const missingOldEntries = existing.log.filter((entry) => entry?.id && !nextIds.has(entry.id));
     if (missingOldEntries.length > 0) {
-      // Reinsere entradas antigas preservando a ordem cronológica (nunca permite apagar histórico)
       next.log = [...nextLog, ...missingOldEntries];
     }
+  }
+  if (Array.isArray(next.log) && next.log.length > MAX_INLINE_LOG_ENTRIES) {
+    next.log = next.log.slice(0, MAX_INLINE_LOG_ENTRIES);
   }
 
   // Controle de aprovação documental e histórico de revisões (ISO §7.5)
@@ -189,7 +222,6 @@ function enforceStateWriteGovernance({ existingData, incomingData, user }) {
       if (!doc || typeof doc !== 'object') continue;
       const prev = existingDocsById.get(doc.id);
 
-      // Transição para Publicado exige papel autorizado ou ser aprovador designado no fluxo
       if (doc.status === 'Publicado' && (!prev || prev.status !== 'Publicado')) {
         if (!canApproveDocuments) {
           throw httpError(
@@ -198,6 +230,8 @@ function enforceStateWriteGovernance({ existingData, incomingData, user }) {
             'APPROVAL_FORBIDDEN'
           );
         }
+        const contentStr = typeof doc.content === 'string' ? doc.content : '';
+        const contentSha = crypto.createHash('sha256').update(contentStr).digest('hex');
         const history = Array.isArray(prev?.revisionHistory) ? [...prev.revisionHistory] : [];
         history.push({
           version: doc.version || 1,
@@ -206,28 +240,75 @@ function enforceStateWriteGovernance({ existingData, incomingData, user }) {
           approvedById: user?.id || null,
           approvedAt: nowIso,
           title: doc.title || '',
+          contentSha256: contentSha,
         });
         doc.approvedBy = user?.full_name || user?.email || 'Sistema';
         doc.approvedById = user?.id || null;
         doc.approvedAt = nowIso;
-        doc.revisionHistory = history;
+        doc.contentSha256 = contentSha;
+        doc.revisionHistory = history.slice(-50);
+
+        pendingRevisions.push({
+          documentId: doc.id,
+          documentCode: doc.code || null,
+          version: doc.version || 1,
+          status: 'Publicado',
+          title: doc.title || '',
+          contentSnapshot: contentStr,
+          contentSha256: contentSha,
+        });
       } else if (prev && prev.status === 'Publicado' && doc.status === 'Rascunho' && Number(doc.version) > Number(prev.version || 1)) {
-        // Preserva snapshot da versão publicada anterior antes da nova revisão sobrescrever conteúdo
+        const prevContent = typeof prev.content === 'string' ? prev.content : '';
+        const prevSha = crypto.createHash('sha256').update(prevContent).digest('hex');
         const history = Array.isArray(prev.revisionHistory) ? [...prev.revisionHistory] : [];
+        // Armazena apenas metadados + hash no JSONB; o texto integral vai para a tabela normalizada document_revisions
         history.push({
           version: prev.version || 1,
           status: 'Arquivado (Nova Revisão)',
           archivedAt: nowIso,
           archivedBy: user?.full_name || user?.email || 'Sistema',
           title: prev.title || '',
-          contentSnapshot: typeof prev.content === 'string' ? prev.content.slice(0, 50000) : '',
+          contentSha256: prevSha,
         });
-        doc.revisionHistory = history;
+        doc.revisionHistory = history.slice(-50);
+
+        pendingRevisions.push({
+          documentId: prev.id,
+          documentCode: prev.code || null,
+          version: prev.version || 1,
+          status: 'Arquivado (Nova Revisão)',
+          title: prev.title || '',
+          contentSnapshot: prevContent,
+          contentSha256: prevSha,
+        });
       }
     }
   }
 
-  return { merged: next, changedKeys };
+  return { merged: next, changedKeys, pendingRevisions };
+}
+
+async function persistDocumentRevisions(dbClient, clientId, revisions, user) {
+  if (!Array.isArray(revisions) || revisions.length === 0) return;
+  for (const rev of revisions) {
+    await dbClient.query(
+      `INSERT INTO document_revisions
+         (client_id, document_id, document_code, version, status, title, content_snapshot, content_sha256, acted_by, acted_by_name)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+      [
+        clientId,
+        String(rev.documentId),
+        rev.documentCode || null,
+        Number(rev.version) || 1,
+        String(rev.status || 'Publicado'),
+        String(rev.title || ''),
+        rev.contentSnapshot || null,
+        rev.contentSha256 || null,
+        user?.id || null,
+        user?.full_name || user?.email || 'Sistema',
+      ]
+    );
+  }
 }
 
 async function buildCleanStateFromDb(clientId) {
@@ -400,7 +481,7 @@ async function purgeMockDataAndSyncUsers(clientId, data) {
     data.departments = data.departments.filter(d => d.id !== 'dep-compras');
   }
   if (Array.isArray(data.log)) {
-    data.log = data.log.filter(l => l.userEmail !== 'sys.adm@logan.com.br');
+    data.log = data.log.filter(l => l.userEmail !== 'sys.adm@logan.com.br').slice(0, MAX_INLINE_LOG_ENTRIES);
   }
 
   const clientRes = await pool.query('SELECT nome, cnpj FROM clients WHERE id = $1', [clientId]);
@@ -445,9 +526,11 @@ async function getComplianceState(clientId, user = null) {
       'SELECT data, version, updated_at FROM compliance_client_state WHERE client_id = $1',
       [clientId]
     )).rows[0];
+    const redacted = redactStateForRole(row.data, user);
     return {
-      data: redactStateForRole(row.data, user),
+      data: redacted,
       version: Number(row.version) || 1,
+      sectionHashes: computeSectionHashes(row.data),
       updatedAt: row.updated_at,
     };
   }
@@ -455,7 +538,6 @@ async function getComplianceState(clientId, user = null) {
   const currentVersion = Number(res.rows[0].version) || 1;
   const { data, changed } = await purgeMockDataAndSyncUsers(clientId, res.rows[0].data);
   if (changed) {
-    // Atualiza com CAS na versão atual para não sobrescrever gravações concorrentes
     const updated = await pool.query(
       `UPDATE compliance_client_state
        SET data = $2, version = version + 1, updated_at = NOW()
@@ -467,6 +549,7 @@ async function getComplianceState(clientId, user = null) {
       return {
         data: redactStateForRole(updated.rows[0].data, user),
         version: Number(updated.rows[0].version),
+        sectionHashes: computeSectionHashes(updated.rows[0].data),
         updatedAt: updated.rows[0].updated_at,
       };
     }
@@ -475,6 +558,7 @@ async function getComplianceState(clientId, user = null) {
   return {
     data: redactStateForRole(data, user),
     version: currentVersion,
+    sectionHashes: computeSectionHashes(data),
     updatedAt: res.rows[0].updated_at,
   };
 }
@@ -508,9 +592,9 @@ async function saveComplianceState(clientId, incomingData, { user = null, expect
       }
     }
 
-    const { merged, changedKeys } = user
+    const { merged, changedKeys, pendingRevisions } = user
       ? enforceStateWriteGovernance({ existingData: existingRow?.data || null, incomingData, user })
-      : { merged: structuredClone(incomingData), changedKeys: Object.keys(incomingData) };
+      : { merged: structuredClone(incomingData), changedKeys: Object.keys(incomingData), pendingRevisions: [] };
 
     await scrubSensitiveFieldsFromState(clientId, merged);
 
@@ -534,12 +618,389 @@ async function saveComplianceState(clientId, incomingData, { user = null, expect
       savedRow = upd.rows[0];
     }
 
+    await persistDocumentRevisions(dbClient, clientId, pendingRevisions, user);
     await dbClient.query('COMMIT');
     return {
       data: redactStateForRole(savedRow.data, user),
       version: Number(savedRow.version),
+      sectionHashes: computeSectionHashes(savedRow.data),
       updatedAt: savedRow.updated_at,
       changedKeys,
+    };
+  } catch (err) {
+    await dbClient.query('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    dbClient.release();
+  }
+}
+
+/**
+ * Patch granular por seção (100+ usuários simultâneos):
+ * Recebe apenas as chaves modificadas + `baseHashes` opcionais daquelas chaves.
+ * Conflito 409 só ocorre se OUTRO usuário modificou a MESMA seção simultaneamente!
+ */
+async function patchComplianceSections(clientId, patch, { user = null, baseHashes = null } = {}) {
+  if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
+    throw httpError('Patch inválido.', 400, 'BAD_REQUEST');
+  }
+  const patchKeys = Object.keys(patch);
+  if (patchKeys.length === 0) {
+    throw httpError('Nenhuma seção informada para atualização.', 400, 'BAD_REQUEST');
+  }
+
+  const dbClient = await pool.connect();
+  try {
+    await dbClient.query('BEGIN');
+    const existingRes = await dbClient.query(
+      'SELECT data, version, updated_at FROM compliance_client_state WHERE client_id = $1 FOR UPDATE',
+      [clientId]
+    );
+    if (!existingRes.rows.length) {
+      await dbClient.query('ROLLBACK');
+      return saveComplianceState(clientId, patch, { user });
+    }
+
+    const existingRow = existingRes.rows[0];
+    const existingData = existingRow.data || {};
+
+    // Verifica conflito APENAS nas seções efetivamente alteradas (exceto 'log', que faz merge append-only)
+    if (baseHashes && typeof baseHashes === 'object') {
+      const conflictingSections = [];
+      for (const key of patchKeys) {
+        if (key === 'log' || key === 'notifications') continue;
+        if (baseHashes[key]) {
+          const currentHash = hashSectionValue(existingData[key]);
+          if (currentHash !== baseHashes[key]) {
+            conflictingSections.push(key);
+          }
+        }
+      }
+      if (conflictingSections.length > 0) {
+        await dbClient.query('ROLLBACK');
+        throw httpError(
+          `A seção (${conflictingSections.join(', ')}) foi alterada por outro usuário. Recarregando versão mais recente.`,
+          409,
+          'STATE_CONFLICT',
+          { conflictingSections, currentVersion: Number(existingRow.version), updatedAt: existingRow.updated_at }
+        );
+      }
+    }
+
+    const combined = structuredClone(existingData);
+    for (const key of patchKeys) {
+      if (key === 'log' && Array.isArray(patch.log) && Array.isArray(existingData.log)) {
+        // Merge append-only de entradas novas de log sem conflito entre usuários simultâneos
+        const existingIds = new Set(existingData.log.map((e) => e?.id).filter(Boolean));
+        const freshEntries = patch.log.filter((e) => e?.id && !existingIds.has(e.id));
+        combined.log = [...freshEntries, ...existingData.log].slice(0, MAX_INLINE_LOG_ENTRIES);
+      } else {
+        combined[key] = patch[key];
+      }
+    }
+
+    const { merged, changedKeys, pendingRevisions } = user
+      ? enforceStateWriteGovernance({ existingData, incomingData: combined, user })
+      : { merged: combined, changedKeys: patchKeys, pendingRevisions: [] };
+
+    await scrubSensitiveFieldsFromState(clientId, merged);
+
+    const upd = await dbClient.query(
+      `UPDATE compliance_client_state
+       SET data = $2, version = version + 1, updated_by = $3, updated_at = NOW()
+       WHERE client_id = $1
+       RETURNING data, version, updated_at`,
+      [clientId, JSON.stringify(merged), user?.id || null]
+    );
+    await persistDocumentRevisions(dbClient, clientId, pendingRevisions, user);
+    await dbClient.query('COMMIT');
+
+    return {
+      version: Number(upd.rows[0].version),
+      sectionHashes: computeSectionHashes(upd.rows[0].data),
+      updatedAt: upd.rows[0].updated_at,
+      changedKeys,
+    };
+  } catch (err) {
+    await dbClient.query('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    dbClient.release();
+  }
+}
+
+/**
+ * Operação atômica 1: Confirmação de leitura documental (ISO 7.5) sem conflito 409 e permitida para USER.
+ */
+async function acknowledgeDocument(clientId, docId, user, ipAddress = null) {
+  const dbClient = await pool.connect();
+  try {
+    await dbClient.query('BEGIN');
+    const res = await dbClient.query(
+      'SELECT data, version FROM compliance_client_state WHERE client_id = $1 FOR UPDATE',
+      [clientId]
+    );
+    if (!res.rows.length) throw httpError('Estado do cliente não encontrado.', 404, 'NOT_FOUND');
+
+    const data = structuredClone(res.rows[0].data || {});
+    const docs = Array.isArray(data.documents) ? data.documents : [];
+    const doc = docs.find((d) => String(d.id) === String(docId));
+    if (!doc) throw httpError('Documento não encontrado.', 404, 'NOT_FOUND');
+    if (doc.status !== 'Publicado') throw httpError('Apenas documentos publicados aceitam confirmação de leitura.', 400, 'BAD_REQUEST');
+
+    const docVersion = Number(doc.version) || 1;
+    await dbClient.query(
+      `INSERT INTO document_read_receipts (client_id, document_id, document_version, user_id, ip_address)
+       VALUES ($1, $2, $3, $4, $5)
+       ON CONFLICT (client_id, document_id, document_version, user_id) DO NOTHING`,
+      [clientId, String(doc.id), docVersion, user.id, ipAddress]
+    );
+
+    const readBy = Array.isArray(doc.readBy) ? doc.readBy.map(String) : [];
+    const alreadyRead = readBy.includes(String(user.id));
+    if (!alreadyRead) {
+      doc.readBy = [...readBy, String(user.id)];
+      doc.reads = Math.max(Number(doc.reads) || 0, doc.readBy.length);
+    }
+
+    const upd = await dbClient.query(
+      `UPDATE compliance_client_state
+       SET data = $2, version = version + 1, updated_by = $3, updated_at = NOW()
+       WHERE client_id = $1
+       RETURNING data, version, updated_at`,
+      [clientId, JSON.stringify(data), user.id]
+    );
+    await dbClient.query('COMMIT');
+
+    return {
+      acknowledged: true,
+      alreadyRead,
+      documentCode: doc.code || doc.id,
+      documentVersion: docVersion,
+      reads: doc.reads,
+      readBy: doc.readBy,
+      version: Number(upd.rows[0].version),
+      sectionHashes: computeSectionHashes(upd.rows[0].data),
+      data: redactStateForRole(upd.rows[0].data, user),
+    };
+  } catch (err) {
+    await dbClient.query('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    dbClient.release();
+  }
+}
+
+async function listDocumentRevisions(clientId, docId) {
+  const result = await pool.query(
+    `SELECT id, document_id, document_code, version, status, title, content_sha256, acted_by_name, created_at
+     FROM document_revisions
+     WHERE client_id = $1 AND document_id = $2
+     ORDER BY created_at DESC, id DESC
+     LIMIT 100`,
+    [clientId, String(docId)]
+  );
+  return result.rows;
+}
+
+/**
+ * Operação atômica 2: Conclusão de tarefa pelo colaborador responsável sem conflito 409.
+ */
+async function completeUserTask(clientId, taskId, user) {
+  const role = normalizeRole(user?.role);
+  const dbClient = await pool.connect();
+  try {
+    await dbClient.query('BEGIN');
+    const res = await dbClient.query(
+      'SELECT data FROM compliance_client_state WHERE client_id = $1 FOR UPDATE',
+      [clientId]
+    );
+    if (!res.rows.length) throw httpError('Estado do cliente não encontrado.', 404, 'NOT_FOUND');
+
+    const data = structuredClone(res.rows[0].data || {});
+    const tasks = Array.isArray(data.tasks) ? data.tasks : [];
+    const task = tasks.find((t) => String(t.id) === String(taskId));
+    if (!task) throw httpError('Tarefa não encontrada.', 404, 'NOT_FOUND');
+
+    const isOwner = String(task.userId) === String(user.id);
+    if (!isOwner && role !== 'ADMIN' && role !== 'GESTOR') {
+      throw httpError('Apenas o responsável designado pode concluir esta tarefa.', 403, 'ROLE_FORBIDDEN');
+    }
+
+    task.status = 'Concluída';
+    task.completedAt = new Date().toISOString().slice(0, 10);
+
+    const upd = await dbClient.query(
+      `UPDATE compliance_client_state
+       SET data = $2, version = version + 1, updated_by = $3, updated_at = NOW()
+       WHERE client_id = $1
+       RETURNING data, version, updated_at`,
+      [clientId, JSON.stringify(data), user.id]
+    );
+    await dbClient.query('COMMIT');
+
+    return {
+      task,
+      version: Number(upd.rows[0].version),
+      sectionHashes: computeSectionHashes(upd.rows[0].data),
+      data: redactStateForRole(upd.rows[0].data, user),
+    };
+  } catch (err) {
+    await dbClient.query('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    dbClient.release();
+  }
+}
+
+/**
+ * Operação atômica 3: Correção de treinamento NO SERVIDOR (ISO 7.2/7.3).
+ * O gabarito nunca é confiado ao navegador; nota e aprovação são calculadas de forma autoritativa.
+ */
+async function submitTrainingAttempt(clientId, trainingId, answers, user) {
+  if (!answers || typeof answers !== 'object' || Array.isArray(answers)) {
+    throw httpError('Informe as respostas do treinamento.', 400, 'BAD_REQUEST');
+  }
+
+  const dbClient = await pool.connect();
+  try {
+    await dbClient.query('BEGIN');
+    const res = await dbClient.query(
+      'SELECT data FROM compliance_client_state WHERE client_id = $1 FOR UPDATE',
+      [clientId]
+    );
+    if (!res.rows.length) throw httpError('Estado do cliente não encontrado.', 404, 'NOT_FOUND');
+
+    const data = structuredClone(res.rows[0].data || {});
+    const trainings = Array.isArray(data.trainings) ? data.trainings : [];
+    const training = trainings.find((t) => String(t.id) === String(trainingId));
+    if (!training) throw httpError('Treinamento não encontrado.', 404, 'NOT_FOUND');
+    if (training.status !== 'Publicado') throw httpError('Treinamento não está publicado.', 400, 'BAD_REQUEST');
+
+    const assignments = Array.isArray(training.assignments) ? training.assignments : [];
+    const assignment = assignments.find((a) => String(a.userId) === String(user.id));
+    if (!assignment) throw httpError('Este treinamento não está atribuído ao seu usuário.', 403, 'ROLE_FORBIDDEN');
+    if (assignment.completedAt) throw httpError('Este treinamento já foi concluído.', 400, 'BAD_REQUEST');
+
+    const maxAttempts = Math.max(1, Number(training.maxAttempts) || 3);
+    const currentAttempts = Number(assignment.attempts) || 0;
+    if (currentAttempts >= maxAttempts) {
+      throw httpError('Limite de tentativas atingido para este treinamento.', 400, 'MAX_ATTEMPTS');
+    }
+
+    const questions = Array.isArray(training.questions) ? training.questions : [];
+    const answeredIds = Object.keys(answers);
+    const evaluatedQuestions = questions.filter((q) => answeredIds.includes(String(q.id)));
+    const expectedCount = training.perAttempt ? Math.min(Number(training.perAttempt), questions.length) : questions.length;
+    if (evaluatedQuestions.length === 0 || evaluatedQuestions.length < expectedCount) {
+      throw httpError(`Responda todas as ${expectedCount} questões antes de enviar.`, 400, 'INCOMPLETE_ANSWERS');
+    }
+
+    let correctCount = 0;
+    const review = evaluatedQuestions.map((q) => {
+      const selected = Number(answers[q.id]);
+      const isCorrect = Number.isInteger(selected) && selected === Number(q.correct);
+      if (isCorrect) correctCount += 1;
+      return {
+        questionId: q.id,
+        correct: isCorrect,
+        ...(training.showAnswers ? { correctOption: Number(q.correct) } : {}),
+      };
+    });
+
+    const score = Math.round((correctCount / evaluatedQuestions.length) * 100);
+    const minScore = Number(training.minScore) || 70;
+    const passed = score >= minScore;
+
+    assignment.attempts = currentAttempts + 1;
+    assignment.score = score;
+    if (passed) {
+      assignment.completedAt = new Date().toISOString().slice(0, 10);
+    }
+
+    const upd = await dbClient.query(
+      `UPDATE compliance_client_state
+       SET data = $2, version = version + 1, updated_by = $3, updated_at = NOW()
+       WHERE client_id = $1
+       RETURNING data, version, updated_at`,
+      [clientId, JSON.stringify(data), user.id]
+    );
+    await dbClient.query('COMMIT');
+
+    return {
+      trainingTitle: training.title,
+      score,
+      passed,
+      attempts: assignment.attempts,
+      maxAttempts,
+      completedAt: assignment.completedAt || null,
+      review: training.showAnswers ? review : [],
+      version: Number(upd.rows[0].version),
+      sectionHashes: computeSectionHashes(upd.rows[0].data),
+      data: redactStateForRole(upd.rows[0].data, user),
+    };
+  } catch (err) {
+    await dbClient.query('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    dbClient.release();
+  }
+}
+
+/**
+ * Operação atômica 4: Entrega de evidência de delegação ISO (com anexo real no R2).
+ */
+async function deliverDelegationEvidence(clientId, delegationId, payload, user) {
+  const role = normalizeRole(user?.role);
+  const description = String(payload?.description || '').trim();
+  if (!description) throw httpError('Descreva a evidência entregue.', 400, 'BAD_REQUEST');
+
+  const dbClient = await pool.connect();
+  try {
+    await dbClient.query('BEGIN');
+    const res = await dbClient.query(
+      'SELECT data FROM compliance_client_state WHERE client_id = $1 FOR UPDATE',
+      [clientId]
+    );
+    if (!res.rows.length) throw httpError('Estado do cliente não encontrado.', 404, 'NOT_FOUND');
+
+    const data = structuredClone(res.rows[0].data || {});
+    const delegations = Array.isArray(data.delegations) ? data.delegations : [];
+    const item = delegations.find((d) => String(d.id) === String(delegationId));
+    if (!item) throw httpError('Delegação não encontrada.', 404, 'NOT_FOUND');
+
+    const isOwner = String(item.ownerId) === String(user.id);
+    if (!isOwner && role !== 'ADMIN' && role !== 'GESTOR') {
+      throw httpError('Apenas o responsável pela delegação pode enviar evidências.', 403, 'ROLE_FORBIDDEN');
+    }
+
+    item.status = 'aguardando';
+    item.lastActivity = new Date().toISOString().slice(0, 10);
+    item.note = undefined;
+    item.evidenceDescription = description.slice(0, 4000);
+    if (payload?.model) item.evidenceModel = String(payload.model).slice(0, 200);
+    if (payload?.attachmentKey) {
+      item.inSgd = true;
+      item.attachmentName = String(payload.attachmentName || '').slice(0, 255);
+      item.attachmentUrl = String(payload.attachmentUrl || '');
+      item.attachmentKey = String(payload.attachmentKey || '');
+      item.attachmentSize = Number(payload.attachmentSize) || null;
+    }
+
+    const upd = await dbClient.query(
+      `UPDATE compliance_client_state
+       SET data = $2, version = version + 1, updated_by = $3, updated_at = NOW()
+       WHERE client_id = $1
+       RETURNING data, version, updated_at`,
+      [clientId, JSON.stringify(data), user.id]
+    );
+    await dbClient.query('COMMIT');
+
+    return {
+      delegation: item,
+      version: Number(upd.rows[0].version),
+      sectionHashes: computeSectionHashes(upd.rows[0].data),
+      data: redactStateForRole(upd.rows[0].data, user),
     };
   } catch (err) {
     await dbClient.query('ROLLBACK').catch(() => {});
@@ -563,6 +1024,7 @@ async function resetComplianceState(clientId, user = null) {
     success: true,
     data: res.rows[0].data,
     version: Number(res.rows[0].version),
+    sectionHashes: computeSectionHashes(res.rows[0].data),
     updatedAt: res.rows[0].updated_at,
   };
 }
@@ -570,8 +1032,15 @@ async function resetComplianceState(clientId, user = null) {
 module.exports = {
   getComplianceState,
   saveComplianceState,
+  patchComplianceSections,
+  acknowledgeDocument,
+  listDocumentRevisions,
+  completeUserTask,
+  submitTrainingAttempt,
+  deliverDelegationEvidence,
   resetComplianceState,
   buildCleanStateFromDb,
   redactStateForRole,
   enforceStateWriteGovernance,
+  computeSectionHashes,
 };

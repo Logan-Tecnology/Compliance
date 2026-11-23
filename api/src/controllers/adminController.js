@@ -1,10 +1,11 @@
 const crypto = require('crypto');
 const pool = require('../config/database');
-const { hashPassword, validatePasswordStrength } = require('../middlewares/auth');
+const { isValidUuid, hashPassword, validatePasswordStrength } = require('../middlewares/auth');
 const { sanitizeString } = require('../middlewares/validate');
 const auditService = require('../services/auditService');
 
 const VALID_ROLES = new Set(['ADMIN', 'GESTOR', 'AUDITOR', 'USER']);
+const CLIENT_ID_REGEX = /^[a-zA-Z0-9._-]{2,100}$/;
 
 function slugify(value) {
   return String(value || '')
@@ -31,10 +32,15 @@ async function createClient(req, res) {
   const cnpj = sanitizeString(req.body?.cnpj) || null;
   if (!nome) return res.status(400).json({ error: 'Informe o nome da empresa/cliente.' });
 
+  const requestedId = sanitizeString(req.body?.id);
+  if (requestedId && !CLIENT_ID_REGEX.test(requestedId)) {
+    return res.status(400).json({ error: 'Identificador de cliente inválido. Use apenas letras, números, ponto, hífen ou sublinhado.' });
+  }
+
   const dbClient = await pool.connect();
   try {
     await dbClient.query('BEGIN');
-    const id = sanitizeString(req.body?.id) || `${slugify(nome)}-${crypto.randomBytes(4).toString('hex')}`;
+    const id = requestedId || `${slugify(nome)}-${crypto.randomBytes(4).toString('hex')}`;
     const result = await dbClient.query(
       `INSERT INTO clients (id, nome, cnpj)
        VALUES ($1, $2, $3)
@@ -190,6 +196,7 @@ async function createUser(req, res) {
 
 async function updateUser(req, res) {
   const { userId } = req.params;
+  if (!isValidUuid(userId)) return res.status(400).json({ error: 'ID de usuário inválido.' });
   const fullName = req.body?.full_name !== undefined ? sanitizeString(req.body.full_name) : undefined;
   const position = req.body?.position !== undefined ? (sanitizeString(req.body.position) || null) : undefined;
   const requestedRole = req.body?.role !== undefined ? String(req.body.role).toUpperCase() : undefined;
@@ -277,6 +284,7 @@ async function updateUser(req, res) {
 
 async function revokeUserSessions(req, res) {
   const { userId } = req.params;
+  if (!isValidUuid(userId)) return res.status(400).json({ error: 'ID de usuário inválido.' });
   try {
     const del = await pool.query('DELETE FROM sessions WHERE user_id = $1', [userId]);
     await auditService.recordAudit({
@@ -296,6 +304,7 @@ async function revokeUserSessions(req, res) {
 
 async function linkUserToClient(req, res) {
   const { userId, clientId } = req.params;
+  if (!isValidUuid(userId)) return res.status(400).json({ error: 'ID de usuário inválido.' });
   try {
     await pool.query(
       'INSERT INTO user_clients (user_id, client_id) VALUES ($1, $2) ON CONFLICT DO NOTHING',
@@ -319,6 +328,7 @@ async function linkUserToClient(req, res) {
 
 async function unlinkUserFromClient(req, res) {
   const { userId, clientId } = req.params;
+  if (!isValidUuid(userId)) return res.status(400).json({ error: 'ID de usuário inválido.' });
   try {
     await pool.query('DELETE FROM user_clients WHERE user_id = $1 AND client_id = $2', [userId, clientId]);
     await auditService.recordAudit({

@@ -7,6 +7,8 @@ import { normById, CLAUSE_GROUPS, groupOfClause } from '@/data/compliance/norms'
 import { assignmentStatus } from './TrainingReport';
 import { FAQ } from './Support';
 import { askComplianceAssistant } from '@/lib/complianceAi';
+import { complianceService, type TrainingReviewItem } from '@/services/complianceService';
+import { complianceStorage } from '@/services/complianceStorage';
 import type { Delegation, Question } from '@/types/compliance';
 
 function useMine() {
@@ -64,12 +66,13 @@ export function MyPanel() {
 }
 
 export function MyTasks() {
-  const { update, log, toast, me } = useStore();
+  const { applyServerState, toast, me, clientId } = useStore();
   const { tasks, delegs } = useMine();
   const [banner, setBanner] = useState(true);
   const [tab, setTab] = useState<'all' | 'tasks' | 'resp' | 'iso'>('all');
   const [q, setQ] = useState('');
   const [deliver, setDeliver] = useState<Delegation | null>(null);
+  const [completingId, setCompletingId] = useState<string | null>(null);
   const weekEnd = addDays(todayISO(), 7);
   const items = [
     ...tasks.map(t => ({ id: t.id, kind: t.kind === 'Tarefa' ? 'tasks' : 'resp', title: t.title, sub: t.description, due: t.due, done: t.status === 'Concluída', tag: t.kind, task: t, deleg: null as Delegation | null })),
@@ -77,12 +80,27 @@ export function MyTasks() {
   ];
   const pending = items.filter(i => !i.done);
   const list = items.filter(i => (tab === 'all' || i.kind === tab) && (!q || i.title.toLowerCase().includes(q.toLowerCase()))).sort((a, b) => Number(a.done) - Number(b.done) || (a.due ?? '9').localeCompare(b.due ?? '9'));
+
+  const handleCompleteTask = async (taskId: string) => {
+    setCompletingId(taskId);
+    try {
+      const res = await complianceService.completeTask(clientId, taskId);
+      applyServerState(res.data, res.version, res.sectionHashes);
+      toast('Tarefa concluída com sucesso');
+    } catch (err: unknown) {
+      const msg = (err as { response?: { data?: { error?: string } } })?.response?.data?.error || 'Erro ao concluir tarefa.';
+      toast(msg, 'error');
+    } finally {
+      setCompletingId(null);
+    }
+  };
+
   return (
     <div className="mx-auto max-w-[720px] px-4 py-2">
       {banner && (
         <div className="relative mb-4 flex gap-4 rounded-2xl bg-gradient-to-r from-blue-600 to-violet-600 p-5 text-white">
           <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-white/15"><ListChecks className="h-5 w-5" /></span>
-          <div><div className="font-semibold">Bem-vindo às suas Tarefas!</div><p className="mt-1 text-sm opacity-90">Aqui ficam todas as atividades atribuídas ao você — tarefas, delegações ISO e evidências. Conclua no prazo para contribuir com a certificação da sua empresa.</p><button onClick={() => setBanner(false)} className="mt-3 flex items-center gap-1 rounded-md bg-white/20 px-3 py-1.5 text-xs font-semibold hover:bg-white/30">Entendi, vamos lá! <ArrowRight className="h-3 w-3" /></button></div>
+          <div><div className="font-semibold">Bem-vindo às suas Tarefas!</div><p className="mt-1 text-sm opacity-90">Aqui ficam todas as atividades atribuídas a você — tarefas, delegações ISO e evidências. Conclua no prazo para contribuir com a certificação da sua empresa.</p><button onClick={() => setBanner(false)} className="mt-3 flex items-center gap-1 rounded-md bg-white/20 px-3 py-1.5 text-xs font-semibold hover:bg-white/30">Entendi, vamos lá! <ArrowRight className="h-3 w-3" /></button></div>
           <button onClick={() => setBanner(false)} className="absolute right-3 top-3 opacity-80"><X className="h-4 w-4" /></button>
         </div>
       )}
@@ -104,12 +122,12 @@ export function MyTasks() {
             <div className="min-w-0 flex-1"><div className={cx('text-sm font-medium', i.done && 'line-through')}>{i.title}</div><div className="truncate text-xs text-slate-400">{i.sub}</div></div>
             <Badge color={i.tag === 'Aprovado' ? 'green' : i.tag === 'Aguardando aprovação' ? 'orange' : 'white'}>{i.tag}</Badge>
             <span className={cx('w-20 text-right text-xs', !i.done && isOverdue(i.due) ? 'font-semibold text-red-600' : 'text-slate-400')}>{fmtDate(i.due)}</span>
-            {!i.done && i.task && <Button size="xs" variant="success" onClick={() => { update(x => { x.tasks.find(t => t.id === i.task!.id)!.status = 'Concluída'; }); log('Tarefas', 'Tarefa concluída'); toast('Tarefa concluída'); }}><CheckCircle2 className="h-3 w-3" />Concluir</Button>}
+            {!i.done && i.task && <Button size="xs" variant="success" loading={completingId === i.task.id} onClick={() => handleCompleteTask(i.task!.id)}><CheckCircle2 className="h-3 w-3" />Concluir</Button>}
             {!i.done && i.deleg && <Button size="xs" onClick={() => setDeliver(i.deleg)}><Upload className="h-3 w-3" />Entregar</Button>}
           </Card>
         ))}</div>
       )}
-      <DeliverModal deleg={deliver} onClose={() => setDeliver(null)} onDone={() => toast('Evidência enviada — aguardando aprovação do gestor')} />
+      <DeliverModal deleg={deliver} onClose={() => setDeliver(null)} onDone={() => toast('Evidência enviada e armazenada com sucesso — aguardando aprovação do gestor')} />
       {!me.userId && <p className="mt-6 text-center text-xs text-slate-400">Você está no modo parceiro; as tarefas são exibidas para os usuários da empresa.</p>}
     </div>
   );
@@ -117,17 +135,51 @@ export function MyTasks() {
 
 function DeliverModal({ deleg, onClose, onDone }: { deleg: Delegation | null; onClose: () => void; onDone: () => void }) {
   const d = useData();
-  const { update, log } = useStore();
-  const [model, setModel] = useState(''); const [desc, setDesc] = useState(''); const [file, setFile] = useState('');
+  const { applyServerState, toast, clientId } = useStore();
+  const [model, setModel] = useState('');
+  const [desc, setDesc] = useState('');
+  const [selectedFile, setSelectedFile] = useState<File | null>(null);
+  const [submitting, setSubmitting] = useState(false);
   const models = d.evidenceModels.filter(m => m.active);
-  const close = () => { setModel(''); setDesc(''); setFile(''); onClose(); };
+  const close = () => { setModel(''); setDesc(''); setSelectedFile(null); onClose(); };
+
+  const handleSubmit = async () => {
+    if (!deleg || !desc.trim() || submitting) return;
+    setSubmitting(true);
+    try {
+      let attachment: { attachmentName?: string; attachmentUrl?: string; attachmentKey?: string; attachmentSize?: number } = {};
+      if (selectedFile) {
+        const uploaded = await complianceStorage.uploadFile(clientId, selectedFile, 'evidences');
+        attachment = {
+          attachmentName: uploaded.filename,
+          attachmentUrl: uploaded.url || uploaded.proxyUrl,
+          attachmentKey: uploaded.key,
+          attachmentSize: uploaded.size,
+        };
+      }
+      const res = await complianceService.deliverDelegation(clientId, deleg.id, {
+        model: model || undefined,
+        description: desc.trim(),
+        ...attachment,
+      });
+      applyServerState(res.data, res.version, res.sectionHashes);
+      onDone();
+      close();
+    } catch (err: unknown) {
+      const msg = (err as { response?: { data?: { error?: string } } })?.response?.data?.error || 'Falha ao enviar evidência.';
+      toast(msg, 'error');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
   return (
-    <Modal open={!!deleg} onClose={close} title="Enviar evidência" width="max-w-md" footer={<><Button variant="outline" onClick={close}>Cancelar</Button><Button disabled={!desc.trim()} onClick={() => { update(x => { const it = x.delegations.find(y => y.id === deleg!.id)!; it.status = 'aguardando'; it.inSgd = it.inSgd || !!file; it.lastActivity = todayISO(); it.note = undefined; }); log('Bancada de Trabalho', 'Evidência enviada', `§${deleg!.code}`); onDone(); close(); }}>Enviar</Button></>}>
+    <Modal open={!!deleg} onClose={close} title="Enviar evidência" width="max-w-md" footer={<><Button variant="outline" onClick={close}>Cancelar</Button><Button disabled={!desc.trim() || submitting} loading={submitting} onClick={handleSubmit}>Enviar</Button></>}>
       <p className="mb-4 text-sm text-slate-600"><b>{deleg && normById(deleg.normId).name} §{deleg?.code}</b> — {deleg?.title}</p>
       <div className="space-y-4">
         <Field label="Modelo de evidência"><select className="input" value={model} onChange={e => setModel(e.target.value)}><option value="">Selecione...</option>{models.map(m => <option key={m.id}>{m.name}</option>)}</select></Field>
         <Field label="Descrição" required><textarea className="input h-24" value={desc} onChange={e => setDesc(e.target.value)} placeholder="Descreva a evidência entregue..." /></Field>
-        <Field label="Anexo"><input type="file" className="input" onChange={e => setFile(e.target.files?.[0]?.name ?? '')} /></Field>
+        <Field label="Anexo (salvo no R2 Storage)"><input type="file" accept=".pdf,.png,.jpg,.jpeg,.webp,.gif,.doc,.docx,.xls,.xlsx,.csv,.txt,.zip" className="input" onChange={e => setSelectedFile(e.target.files?.[0] ?? null)} /></Field>
       </div>
     </Modal>
   );
@@ -135,12 +187,30 @@ function DeliverModal({ deleg, onClose, onDone }: { deleg: Delegation | null; on
 
 export function MyDocuments() {
   const d = useData();
-  const { update, log, toast, me } = useStore();
+  const { applyServerState, toast, me, clientId } = useStore();
   const { docs } = useMine();
   const [q, setQ] = useState('');
   const [open, setOpen] = useState<string | null>(null);
+  const [acknowledging, setAcknowledging] = useState(false);
   const doc = docs.find(x => x.id === open);
   const list = docs.filter(x => !q || `${x.code} ${x.title}`.toLowerCase().includes(q.toLowerCase()));
+
+  const handleAcknowledge = async () => {
+    if (!doc || acknowledging) return;
+    setAcknowledging(true);
+    try {
+      const res = await complianceService.acknowledgeDocument(clientId, doc.id);
+      applyServerState(res.data, res.version, res.sectionHashes);
+      toast('Leitura confirmada e registrada na trilha de auditoria');
+      setOpen(null);
+    } catch (err: unknown) {
+      const msg = (err as { response?: { data?: { error?: string } } })?.response?.data?.error || 'Erro ao confirmar leitura.';
+      toast(msg, 'error');
+    } finally {
+      setAcknowledging(false);
+    }
+  };
+
   return (
     <div className="mx-auto max-w-[800px] px-4 py-6">
       <h1 className="mb-1 text-xl font-bold">Biblioteca de Documentos</h1>
@@ -151,7 +221,7 @@ export function MyDocuments() {
           <Card key={x.id} onClick={() => setOpen(x.id)} className="flex cursor-pointer items-center gap-3 px-4 py-3 hover:border-blue-200"><span className="text-xl">{t?.icon}</span><div className="flex-1"><div className="text-sm font-medium"><span className="font-mono text-xs" style={{ color: t?.color }}>{x.code}</span> {x.title}</div><div className="text-xs text-slate-400">{t?.name} · v{x.version} · publicado em {fmtDate(x.createdAt)}</div></div>{read ? <Badge color="green"><CheckCircle2 className="h-3 w-3" />Lido</Badge> : <Badge color="amber">Leitura pendente</Badge>}</Card>
         ); })}</div>
       )}
-      <Modal open={!!doc} onClose={() => setOpen(null)} title={doc ? `${doc.code} — ${doc.title}` : ''} width="max-w-2xl" footer={doc && me.userId && !(doc.readBy ?? []).includes(me.userId) ? <Button onClick={() => { update(x => { const y = x.documents.find(z => z.id === doc.id)!; y.readBy = [...(y.readBy ?? []), me.userId!]; y.reads += 1; }); log('Documentos', 'Leitura confirmada', doc.code); toast('Leitura confirmada'); setOpen(null); }}><Eye className="h-4 w-4" />Confirmar leitura</Button> : <Button variant="outline" onClick={() => setOpen(null)}>Fechar</Button>}>
+      <Modal open={!!doc} onClose={() => setOpen(null)} title={doc ? `${doc.code} — ${doc.title}` : ''} width="max-w-2xl" footer={doc && me.userId && !(doc.readBy ?? []).includes(me.userId) ? <Button loading={acknowledging} onClick={handleAcknowledge}><Eye className="h-4 w-4" />Confirmar leitura</Button> : <Button variant="outline" onClick={() => setOpen(null)}>Fechar</Button>}>
         <div className="whitespace-pre-wrap text-sm leading-relaxed text-slate-700">{doc?.content}</div>
       </Modal>
     </div>
@@ -184,7 +254,7 @@ const shuffle = <T,>(arr: T[]) => { const a = [...arr]; for (let i = a.length - 
 export function TakeTraining() {
   const { id } = useParams();
   const d = useData();
-  const { update, log, me } = useStore();
+  const { applyServerState, toast, me, clientId } = useStore();
   const nav = useNavigate();
   const t = d.trainings.find(x => x.id === id);
   const a = t?.assignments.find(x => x.userId === me.userId);
@@ -194,19 +264,36 @@ export function TakeTraining() {
     return qs.slice(0, t.perAttempt ?? qs.length).map(q => ({ q, order: shuffle(q.options.map((_, i) => i)) }));
   });
   const [answers, setAnswers] = useState<Record<string, number>>({});
-  const [result, setResult] = useState<{ score: number; passed: boolean } | null>(null);
+  const [submitting, setSubmitting] = useState(false);
+  const [result, setResult] = useState<{ score: number; passed: boolean; attempts: number; maxAttempts: number; review: TrainingReviewItem[] } | null>(null);
   if (!t || !a) return <Navigate to="/user/trainings" replace />;
   const st = assignmentStatus(t, a);
   if (!result && (st === 'Concluído' || st === 'Reprovado')) return <Navigate to="/user/trainings" replace />;
-  const submit = () => {
-    const correct = quiz.filter(({ q }) => answers[q.id] === q.correct).length;
-    const score = Math.round((correct / quiz.length) * 100);
-    const passed = score >= t.minScore;
-    update(x => { const aa = x.trainings.find(y => y.id === t.id)!.assignments.find(y => y.userId === me.userId)!; aa.attempts += 1; aa.score = score; if (passed) aa.completedAt = todayISO(); });
-    log('Treinamento', passed ? `Treinamento concluído (${score}%)` : `Tentativa reprovada (${score}%)`, t.title);
-    setResult({ score, passed });
+
+  const submit = async () => {
+    if (submitting) return;
+    setSubmitting(true);
+    try {
+      const res = await complianceService.submitTraining(clientId, t.id, answers);
+      applyServerState(res.data, res.version, res.sectionHashes);
+      setResult({
+        score: res.score,
+        passed: res.passed,
+        attempts: res.attempts,
+        maxAttempts: res.maxAttempts,
+        review: res.review || [],
+      });
+    } catch (err: unknown) {
+      const msg = (err as { response?: { data?: { error?: string } } })?.response?.data?.error || 'Erro ao enviar respostas do treinamento.';
+      toast(msg, 'error');
+    } finally {
+      setSubmitting(false);
+    }
   };
+
   const attemptsLeft = t.maxAttempts - a.attempts;
+  const reviewByQ = new Map((result?.review || []).map((r) => [r.questionId, r]));
+
   return (
     <div className="mx-auto max-w-[720px] px-4 py-6">
       <button onClick={() => nav('/user/trainings')} className="mb-3 text-xs text-slate-500 hover:underline">← Meus treinamentos</button>
@@ -219,8 +306,22 @@ export function TakeTraining() {
           <div className="text-3xl font-bold">{result.score}%</div>
           <div className={cx('font-semibold', result.passed ? 'text-green-700' : 'text-red-600')}>{result.passed ? 'Aprovado!' : 'Não atingiu a nota mínima'}</div>
           <p className="mx-auto mt-2 max-w-md text-sm text-slate-600">{result.passed ? t.approvalMsg : t.failMsg}</p>
-          {!result.passed && <p className="mt-1 text-xs text-slate-400">{t.maxAttempts - a.attempts > 0 ? `Você ainda tem ${t.maxAttempts - a.attempts} tentativa(s).` : 'Limite de tentativas atingido — fale com o gestor.'}</p>}
-          {t.showAnswers && <div className="mt-5 space-y-2 text-left">{quiz.map(({ q }, i) => { const ok = answers[q.id] === q.correct; return <div key={q.id} className={cx('rounded-lg border p-3 text-sm', ok ? 'border-green-200 bg-green-50/50' : 'border-red-200 bg-red-50/50')}><div className="font-medium">{i + 1}. {q.text}</div><div className="mt-1 text-xs">{ok ? '✓ Correta' : <>✕ Sua resposta: {q.options[answers[q.id]] ?? '—'} · <b>Correta: {q.options[q.correct]}</b></>}</div></div>; })}</div>}
+          {!result.passed && <p className="mt-1 text-xs text-slate-400">{result.maxAttempts - result.attempts > 0 ? `Você ainda tem ${result.maxAttempts - result.attempts} tentativa(s).` : 'Limite de tentativas atingido — fale com o gestor.'}</p>}
+          {t.showAnswers && result.review.length > 0 && (
+            <div className="mt-5 space-y-2 text-left">
+              {quiz.map(({ q }, i) => {
+                const rev = reviewByQ.get(q.id);
+                const ok = Boolean(rev?.correct);
+                const correctText = rev?.correctOption !== undefined ? q.options[rev.correctOption] : '—';
+                return (
+                  <div key={q.id} className={cx('rounded-lg border p-3 text-sm', ok ? 'border-green-200 bg-green-50/50' : 'border-red-200 bg-red-50/50')}>
+                    <div className="font-medium">{i + 1}. {q.text}</div>
+                    <div className="mt-1 text-xs">{ok ? '✓ Correta' : <>✕ Sua resposta: {q.options[answers[q.id]] ?? '—'} · <b>Correta: {correctText}</b></>}</div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
           <Button className="mt-5" onClick={() => nav('/user/trainings')}>Voltar</Button>
         </Card>
       ) : (
@@ -232,7 +333,7 @@ export function TakeTraining() {
               <div className="space-y-1.5">{order.map(oi => <label key={oi} className={cx('flex cursor-pointer items-center gap-2 rounded-lg border px-3 py-2 text-sm', answers[q.id] === oi ? 'border-blue-400 bg-blue-50' : 'border-slate-200 hover:bg-slate-50')}><input type="radio" name={q.id} className="accent-blue-600" checked={answers[q.id] === oi} onChange={() => setAnswers({ ...answers, [q.id]: oi })} />{q.options[oi]}</label>)}</div>
             </Card>
           ))}</div>
-          <div className="mt-5 flex justify-end"><Button size="lg" disabled={Object.keys(answers).length < quiz.length || attemptsLeft <= 0} onClick={submit}>Enviar respostas</Button></div>
+          <div className="mt-5 flex justify-end"><Button size="lg" loading={submitting} disabled={Object.keys(answers).length < quiz.length || attemptsLeft <= 0 || submitting} onClick={submit}>Enviar respostas</Button></div>
         </>
       )}
     </div>

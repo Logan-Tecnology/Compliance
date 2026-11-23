@@ -3,6 +3,12 @@ const bcrypt = require('bcryptjs');
 const env = require('../config/env');
 
 const BCRYPT_SALT_ROUNDS = 12;
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const LAST_SEEN_THROTTLE_MS = 5 * 60 * 1000;
+
+function isValidUuid(value) {
+  return typeof value === 'string' && UUID_REGEX.test(value.trim());
+}
 
 function hashPassword(password) {
   return bcrypt.hash(password, BCRYPT_SALT_ROUNDS);
@@ -100,6 +106,59 @@ function rateLimiter({ maxAttempts = 10, windowMs = 15 * 60 * 1000, maxBuckets =
   };
 }
 
+/**
+ * Proteção contra força bruta compatível com NAT corporativo (100+ funcionários no mesmo IP):
+ * conta APENAS falhas por e-mail e por (IP + e-mail), sem travar usuários legítimos do mesmo escritório.
+ */
+function createLoginFailureGuard({ maxFailures = 5, windowMs = 15 * 60 * 1000, maxBuckets = 10000 } = {}) {
+  const failures = new Map();
+
+  const prune = (now) => {
+    for (const [k, v] of failures.entries()) {
+      if (v.expiresAt <= now) failures.delete(k);
+    }
+  };
+
+  const timer = setInterval(() => prune(Date.now()), 5 * 60 * 1000);
+  if (typeof timer.unref === 'function') timer.unref();
+
+  const keysFor = (email, ip) => {
+    const normEmail = String(email || '').trim().toLowerCase();
+    const normIp = String(ip || 'anon');
+    return [`email:${normEmail}`, `ip_email:${normIp}:${normEmail}`];
+  };
+
+  return {
+    isBlocked(email, ip) {
+      const now = Date.now();
+      for (const k of keysFor(email, ip)) {
+        const entry = failures.get(k);
+        if (entry && entry.expiresAt > now && entry.count >= maxFailures) {
+          return { blocked: true, retryAfterSeconds: Math.ceil((entry.expiresAt - now) / 1000) };
+        }
+      }
+      return { blocked: false, retryAfterSeconds: 0 };
+    },
+    recordFailure(email, ip) {
+      const now = Date.now();
+      if (failures.size >= maxBuckets) prune(now);
+      for (const k of keysFor(email, ip)) {
+        const entry = failures.get(k);
+        if (!entry || entry.expiresAt <= now) {
+          failures.set(k, { count: 1, expiresAt: now + windowMs });
+        } else {
+          entry.count += 1;
+        }
+      }
+    },
+    clearFailures(email, ip) {
+      for (const k of keysFor(email, ip)) {
+        failures.delete(k);
+      }
+    },
+  };
+}
+
 function createAuthMiddleware(pool) {
   return async function authenticate(req, res, next) {
     try {
@@ -107,12 +166,19 @@ function createAuthMiddleware(pool) {
       if (!token) return res.status(401).json({ error: 'Não autenticado.' });
 
       const tokenHash = hashToken(token);
+      // 1 única query SQL traz sessão, usuário, idle timeout e clientes permitidos (50% menos queries no DB)
       const result = await pool.query(
-        `SELECT s.id AS session_id, s.csrf_token, s.expires_at,
-                u.id, u.full_name, u.email, u.role, u.position, u.is_active
+        `SELECT s.id AS session_id, s.csrf_token, s.expires_at, s.last_seen_at, s.idle_timeout_minutes,
+                u.id, u.full_name, u.email, u.role, u.position, u.is_active,
+                COALESCE(ARRAY_AGG(uc.client_id) FILTER (WHERE uc.client_id IS NOT NULL), '{}') AS clients
          FROM sessions s
          JOIN users u ON u.id = s.user_id
-         WHERE s.token_hash = $1 AND s.expires_at > NOW() AND u.is_active = true
+         LEFT JOIN user_clients uc ON uc.user_id = u.id
+         WHERE s.token_hash = $1
+           AND s.expires_at > NOW()
+           AND s.last_seen_at > NOW() - (s.idle_timeout_minutes || ' minutes')::interval
+           AND u.is_active = true
+         GROUP BY s.id, u.id
          LIMIT 1`,
         [tokenHash]
       );
@@ -122,17 +188,23 @@ function createAuthMiddleware(pool) {
       }
 
       const row = result.rows[0];
-      const clients = await pool.query('SELECT client_id FROM user_clients WHERE user_id = $1', [row.id]);
       req.user = {
         id: row.id,
         full_name: row.full_name,
         email: row.email,
         role: row.role,
         position: row.position,
-        clients: clients.rows.map((r) => r.client_id),
+        clients: Array.isArray(row.clients) ? row.clients : [],
       };
       req.session = { id: row.session_id, csrfToken: row.csrf_token };
       req.sessionToken = token;
+
+      // Atualiza last_seen_at de forma assíncrona com throttle de 5 min para não sobrecarregar o banco
+      const lastSeenMs = row.last_seen_at ? new Date(row.last_seen_at).getTime() : 0;
+      if (Date.now() - lastSeenMs > LAST_SEEN_THROTTLE_MS) {
+        pool.query('UPDATE sessions SET last_seen_at = NOW() WHERE id = $1', [row.session_id]).catch(() => {});
+      }
+
       return next();
     } catch (err) {
       console.error('[AUTH] Falha ao validar sessão:', err.message);
@@ -151,6 +223,7 @@ function verifyCsrf(req, res, next) {
 }
 
 module.exports = {
+  isValidUuid,
   hashPassword,
   comparePassword,
   validatePasswordStrength,
@@ -160,6 +233,7 @@ module.exports = {
   setSessionCookie,
   clearSessionCookie,
   rateLimiter,
+  createLoginFailureGuard,
   createAuthMiddleware,
   verifyCsrf,
 };

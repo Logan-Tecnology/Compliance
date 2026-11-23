@@ -30,6 +30,7 @@ interface Ctx {
   data: TenantData | null;
   me: { name: string; email: string; role: string; userId: string | null; isPartner: boolean };
   update: (fn: (d: TenantData) => void) => void;
+  applyServerState: (nextData: TenantData, nextVersion?: number, nextHashes?: Record<string, string>) => void;
   log: (module: string, action: string, ref?: string) => void;
   toast: (msg: string, kind?: Toast['kind']) => void;
   toasts: Toast[];
@@ -108,15 +109,82 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   const [toasts, setToasts] = useState<Toast[]>([]);
   const saveTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const versionByClientRef = useRef<Record<string, number>>({});
+  const sectionHashesByClientRef = useRef<Record<string, Record<string, string>>>({});
+  const pendingPatchRef = useRef<{ tid: string; keys: Set<string>; latestData: TenantData } | null>(null);
+  const saveChainRef = useRef<Promise<void>>(Promise.resolve());
 
-  // Remove qualquer cache legado sensível do localStorage ao iniciar
+  const toast = useCallback((msg: string, kind: Toast['kind'] = 'success') => {
+    const id = Date.now() + Math.random();
+    setToasts(t => [...t, { id, msg, kind }]);
+    setTimeout(() => setToasts(t => t.filter(x => x.id !== id)), 3200);
+  }, []);
+
+  const flushPendingPatch = useCallback(() => {
+    if (saveTimeoutRef.current) {
+      clearTimeout(saveTimeoutRef.current);
+      saveTimeoutRef.current = null;
+    }
+    const pending = pendingPatchRef.current;
+    if (!pending || pending.keys.size === 0) return;
+    pendingPatchRef.current = null;
+
+    const { tid, keys, latestData } = pending;
+    const patch: Record<string, unknown> = {};
+    const baseHashes: Record<string, string> = {};
+    const knownHashes = sectionHashesByClientRef.current[tid] || {};
+    for (const key of keys) {
+      patch[key] = (latestData as unknown as Record<string, unknown>)[key];
+      if (knownHashes[key]) baseHashes[key] = knownHashes[key];
+    }
+
+    // Serializa patches em fila para evitar corrida entre múltiplos cliques rápidos do mesmo usuário
+    saveChainRef.current = saveChainRef.current.then(async () => {
+      try {
+        const res = await complianceService.patchState(tid, patch, baseHashes);
+        if (typeof res?.version === 'number') versionByClientRef.current[tid] = res.version;
+        if (res?.sectionHashes) sectionHashesByClientRef.current[tid] = res.sectionHashes;
+      } catch (e: unknown) {
+        const resp = (e as { response?: { status?: number; data?: { code?: string; error?: string } } })?.response;
+        if (resp?.status === 409 && resp?.data?.code === 'STATE_CONFLICT') {
+          toast('Outro usuário alterou a mesma seção. Recarregando versão mais recente...', 'error');
+          try {
+            const latest = await complianceService.getState(tid);
+            if (typeof latest?.version === 'number') versionByClientRef.current[tid] = latest.version;
+            if (latest?.sectionHashes) sectionHashesByClientRef.current[tid] = latest.sectionHashes;
+            if (latest?.data) {
+              const normalized = normalizeClientData(latest.data, selectedClient?.nome, selectedClient?.cnpj || undefined);
+              setState(curr => ({ ...curr, data: { ...curr.data, [tid]: normalized } }));
+            }
+          } catch {}
+        } else if (resp?.status === 403) {
+          toast(resp?.data?.error || 'Seu perfil não tem permissão para salvar esta alteração.', 'error');
+        } else {
+          console.warn('[ComplianceStore] Erro ao sincronizar patch com backend:', e);
+        }
+      }
+    });
+  }, [selectedClient?.nome, selectedClient?.cnpj, toast]);
+
+  // Remove caches legados sensíveis do localStorage e garante flush ao sair da página
   useEffect(() => {
     purgeLegacyLocalStorage();
-  }, []);
+    const handleBeforeUnload = () => {
+      if (pendingPatchRef.current && pendingPatchRef.current.keys.size > 0) {
+        flushPendingPatch();
+      }
+    };
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    return () => {
+      window.removeEventListener('beforeunload', handleBeforeUnload);
+      handleBeforeUnload();
+    };
+  }, [flushPendingPatch]);
 
   // Carregar dados da API ao trocar de cliente
   useEffect(() => {
     let cancelled = false;
+    // Garante flush de alterações pendentes antes de trocar de cliente
+    flushPendingPatch();
 
     async function loadClientData() {
       if (!selectedClient?.id) {
@@ -129,9 +197,8 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       try {
         const res = await complianceService.getState(selectedClient.id);
         if (cancelled) return;
-        if (typeof res?.version === 'number') {
-          versionByClientRef.current[selectedClient.id] = res.version;
-        }
+        if (typeof res?.version === 'number') versionByClientRef.current[selectedClient.id] = res.version;
+        if (res?.sectionHashes) sectionHashesByClientRef.current[selectedClient.id] = res.sectionHashes;
 
         let clientData: TenantData;
         if (res?.data && Object.keys(res.data).length > 0) {
@@ -140,6 +207,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
           clientData = normalizeClientData(null, selectedClient.nome, selectedClient.cnpj || undefined);
           complianceService.saveState(selectedClient.id, clientData, versionByClientRef.current[selectedClient.id]).then((saved) => {
             if (typeof saved?.version === 'number') versionByClientRef.current[selectedClient.id] = saved.version;
+            if (saved?.sectionHashes) sectionHashesByClientRef.current[selectedClient.id] = saved.sectionHashes;
           }).catch(() => {});
         }
 
@@ -173,7 +241,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     return () => {
       cancelled = true;
     };
-  }, [selectedClient?.id, selectedClient?.nome, user?.id, clientsLoading]);
+  }, [selectedClient?.id, selectedClient?.nome, selectedClient?.cnpj, user?.id, clientsLoading, flushPendingPatch]);
 
   const tenantId = selectedClient?.id || state.session.tenantId || clientId;
   const data = state.data[tenantId] ?? loganTenant(selectedClient?.nome, selectedClient?.cnpj || undefined);
@@ -197,11 +265,14 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     };
   }, [user]);
 
-  const toast = useCallback((msg: string, kind: Toast['kind'] = 'success') => {
-    const id = Date.now() + Math.random();
-    setToasts(t => [...t, { id, msg, kind }]);
-    setTimeout(() => setToasts(t => t.filter(x => x.id !== id)), 3200);
-  }, []);
+  const applyServerState = useCallback((nextData: TenantData, nextVersion?: number, nextHashes?: Record<string, string>) => {
+    const tid = selectedClient?.id || state.session.tenantId || clientId;
+    if (!tid) return;
+    if (typeof nextVersion === 'number') versionByClientRef.current[tid] = nextVersion;
+    if (nextHashes) sectionHashesByClientRef.current[tid] = nextHashes;
+    const normalized = normalizeClientData(nextData, selectedClient?.nome, selectedClient?.cnpj || undefined);
+    setState(s => ({ ...s, data: { ...s.data, [tid]: normalized } }));
+  }, [selectedClient?.id, selectedClient?.nome, selectedClient?.cnpj, state.session.tenantId, clientId]);
 
   const update = useCallback((fn: (d: TenantData) => void) => {
     setState(s => {
@@ -211,38 +282,32 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       const copy: TenantData = structuredClone(current);
       fn(copy);
 
-      // Agendar persistência na API com debounce de 800ms e locking otimista (expectedVersion)
-      if (saveTimeoutRef.current) clearTimeout(saveTimeoutRef.current);
-      saveTimeoutRef.current = setTimeout(() => {
-        const expectedVersion = versionByClientRef.current[tid] ?? null;
-        complianceService.saveState(tid, copy, expectedVersion)
-          .then((saved) => {
-            if (typeof saved?.version === 'number') {
-              versionByClientRef.current[tid] = saved.version;
-            }
-          })
-          .catch((e: unknown) => {
-            const resp = (e as { response?: { status?: number; data?: { code?: string; error?: string } } })?.response;
-            if (resp?.status === 409 && resp?.data?.code === 'STATE_CONFLICT') {
-              toast('Outro usuário alterou os dados deste cliente. Recarregando versão mais recente...', 'error');
-              complianceService.getState(tid).then((latest) => {
-                if (typeof latest?.version === 'number') versionByClientRef.current[tid] = latest.version;
-                if (latest?.data) {
-                  const normalized = normalizeClientData(latest.data, selectedClient?.nome, selectedClient?.cnpj || undefined);
-                  setState(curr => ({ ...curr, data: { ...curr.data, [tid]: normalized } }));
-                }
-              }).catch(() => {});
-            } else if (resp?.status === 403) {
-              toast(resp?.data?.error || 'Seu perfil não tem permissão para salvar esta alteração.', 'error');
-            } else {
-              console.warn('[ComplianceStore] Erro ao sincronizar com backend:', e);
-            }
-          });
-      }, 800);
+      // Identifica somente as seções top-level alteradas para enviar PATCH enxuto (evita conflitos 409 entre 100+ usuários)
+      const changedKeys: string[] = [];
+      const allKeys = new Set([...Object.keys(current), ...Object.keys(copy)]);
+      for (const k of allKeys) {
+        if (JSON.stringify((current as unknown as Record<string, unknown>)[k]) !== JSON.stringify((copy as unknown as Record<string, unknown>)[k])) {
+          changedKeys.push(k);
+        }
+      }
+
+      if (changedKeys.length > 0) {
+        if (pendingPatchRef.current && pendingPatchRef.current.tid === tid) {
+          changedKeys.forEach((k) => pendingPatchRef.current!.keys.add(k));
+          pendingPatchRef.current.latestData = copy;
+        } else {
+          pendingPatchRef.current = { tid, keys: new Set(changedKeys), latestData: copy };
+        }
+
+        if (saveTimeoutRef.current) clearTimeout(saveTimeoutRef.current);
+        saveTimeoutRef.current = setTimeout(() => {
+          flushPendingPatch();
+        }, 600);
+      }
 
       return { ...s, data: { ...s.data, [tid]: copy } };
     });
-  }, [selectedClient?.id, selectedClient?.nome, selectedClient?.cnpj, clientId, toast]);
+  }, [selectedClient?.id, selectedClient?.nome, selectedClient?.cnpj, clientId, flushPendingPatch]);
 
   const log = useCallback((module: string, action: string, ref = '') => {
     update(d => {
@@ -267,9 +332,8 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     setReadyClientId(null);
     try {
       const res = await complianceService.getState(selectedClient.id);
-      if (typeof res?.version === 'number') {
-        versionByClientRef.current[selectedClient.id] = res.version;
-      }
+      if (typeof res?.version === 'number') versionByClientRef.current[selectedClient.id] = res.version;
+      if (res?.sectionHashes) sectionHashesByClientRef.current[selectedClient.id] = res.sectionHashes;
       if (!res?.data) return;
       const clientData = normalizeClientData(res.data, selectedClient.nome, selectedClient.cnpj || undefined);
       setState(s => ({
@@ -294,9 +358,8 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     setIsLoading(true);
     try {
       const res = await complianceService.resetState(selectedClient.id);
-      if (typeof res?.version === 'number') {
-        versionByClientRef.current[selectedClient.id] = res.version;
-      }
+      if (typeof res?.version === 'number') versionByClientRef.current[selectedClient.id] = res.version;
+      if (res?.sectionHashes) sectionHashesByClientRef.current[selectedClient.id] = res.sectionHashes;
       const fresh = res?.data || loganTenant(selectedClient.nome);
       setState(s => ({
         ...s,
@@ -312,7 +375,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
 
   return (
     <StoreCtx.Provider value={{
-      state, setState, tenantId, clientId: tenantId || clientId, tenant, data, me, update, log, toast, toasts, reset, reload, isLoading, isReady
+      state, setState, tenantId, clientId: tenantId || clientId, tenant, data, me, update, applyServerState, log, toast, toasts, reset, reload, isLoading, isReady
     }}>
       {children}
     </StoreCtx.Provider>

@@ -4,7 +4,14 @@ import type { TenantData } from "@/types/compliance";
 export interface ComplianceStateResponse {
   data: TenantData | null;
   version?: number;
+  sectionHashes?: Record<string, string>;
   updatedAt?: string;
+}
+
+export interface CompliancePatchResponse {
+  version: number;
+  sectionHashes: Record<string, string>;
+  updatedAt: string;
 }
 
 export interface ClientSmtpConfig {
@@ -56,6 +63,25 @@ export interface AuditLogPage {
   };
 }
 
+export interface TrainingReviewItem {
+  questionId: string;
+  correct: boolean;
+  correctOption?: number;
+}
+
+export interface TrainingSubmitResponse {
+  trainingTitle: string;
+  score: number;
+  passed: boolean;
+  attempts: number;
+  maxAttempts: number;
+  completedAt: string | null;
+  review: TrainingReviewItem[];
+  version: number;
+  sectionHashes: Record<string, string>;
+  data: TenantData;
+}
+
 export const complianceService = {
   async getState(clientId: string): Promise<ComplianceStateResponse> {
     const res = await api.get<{ success: boolean; data: ComplianceStateResponse }>(
@@ -76,8 +102,73 @@ export const complianceService = {
     return res.data.data;
   },
 
-  async resetState(clientId: string): Promise<{ success: boolean; data?: TenantData; version?: number }> {
-    const res = await api.post<{ success: boolean; data: { success: boolean; data?: TenantData; version?: number } }>(
+  async patchState(
+    clientId: string,
+    patch: Record<string, unknown>,
+    baseHashes?: Record<string, string> | null
+  ): Promise<CompliancePatchResponse> {
+    const res = await api.patch<{ success: boolean; data: CompliancePatchResponse }>(
+      `/compliance/${encodeURIComponent(clientId)}/state`,
+      { patch, baseHashes: baseHashes || undefined }
+    );
+    return res.data.data;
+  },
+
+  async acknowledgeDocument(
+    clientId: string,
+    docId: string
+  ): Promise<{ acknowledged: boolean; alreadyRead: boolean; version: number; sectionHashes: Record<string, string>; data: TenantData }> {
+    const res = await api.post<{
+      success: boolean;
+      data: { acknowledged: boolean; alreadyRead: boolean; version: number; sectionHashes: Record<string, string>; data: TenantData };
+    }>(`/compliance/${encodeURIComponent(clientId)}/documents/${encodeURIComponent(docId)}/acknowledge`);
+    return res.data.data;
+  },
+
+  async completeTask(
+    clientId: string,
+    taskId: string
+  ): Promise<{ version: number; sectionHashes: Record<string, string>; data: TenantData }> {
+    const res = await api.post<{
+      success: boolean;
+      data: { version: number; sectionHashes: Record<string, string>; data: TenantData };
+    }>(`/compliance/${encodeURIComponent(clientId)}/tasks/${encodeURIComponent(taskId)}/complete`);
+    return res.data.data;
+  },
+
+  async submitTraining(
+    clientId: string,
+    trainingId: string,
+    answers: Record<string, number>
+  ): Promise<TrainingSubmitResponse> {
+    const res = await api.post<{ success: boolean; data: TrainingSubmitResponse }>(
+      `/compliance/${encodeURIComponent(clientId)}/trainings/${encodeURIComponent(trainingId)}/submit`,
+      { answers }
+    );
+    return res.data.data;
+  },
+
+  async deliverDelegation(
+    clientId: string,
+    delegationId: string,
+    payload: {
+      model?: string;
+      description: string;
+      attachmentName?: string;
+      attachmentUrl?: string;
+      attachmentKey?: string;
+      attachmentSize?: number;
+    }
+  ): Promise<{ version: number; sectionHashes: Record<string, string>; data: TenantData }> {
+    const res = await api.post<{
+      success: boolean;
+      data: { version: number; sectionHashes: Record<string, string>; data: TenantData };
+    }>(`/compliance/${encodeURIComponent(clientId)}/delegations/${encodeURIComponent(delegationId)}/deliver`, payload);
+    return res.data.data;
+  },
+
+  async resetState(clientId: string): Promise<{ success: boolean; data?: TenantData; version?: number; sectionHashes?: Record<string, string> }> {
+    const res = await api.post<{ success: boolean; data: { success: boolean; data?: TenantData; version?: number; sectionHashes?: Record<string, string> } }>(
       `/compliance/${encodeURIComponent(clientId)}/reset`
     );
     return res.data.data;

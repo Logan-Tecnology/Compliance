@@ -8,6 +8,7 @@ export function Login() {
   const { user, loading, login } = useAuth();
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [rememberMe, setRememberMe] = useState(false);
   const [show, setShow] = useState(false);
   const [error, setError] = useState('');
   const [submitting, setSubmitting] = useState(false);
@@ -19,7 +20,7 @@ export function Login() {
     setError('');
     setSubmitting(true);
     try {
-      await login(email, password, true);
+      await login(email, password, rememberMe);
       navigate('/', { replace: true });
     } catch (err: unknown) {
       setError((err as { response?: { data?: { error?: string } } })?.response?.data?.error ?? 'Não foi possível entrar.');
@@ -97,6 +98,15 @@ export function Login() {
                   </button>
                 </div>
               </div>
+              <label className="flex cursor-pointer items-center gap-2 text-xs text-slate-600">
+                <input
+                  type="checkbox"
+                  checked={rememberMe}
+                  onChange={(event) => setRememberMe(event.target.checked)}
+                  className="h-3.5 w-3.5 rounded accent-blue-700"
+                />
+                Manter conectado neste dispositivo
+              </label>
               <button
                 type="submit"
                 disabled={submitting}

@@ -7,6 +7,34 @@ const { assertSafeExternalUrl } = require('../services/urlSafetyService');
 
 const MAX_TOKENS_MIN = 64;
 const MAX_TOKENS_MAX = 8192;
+const AI_DAILY_USER_LIMIT = Math.max(5, parseInt(process.env.AI_DAILY_USER_LIMIT || '50', 10) || 50);
+const AI_DAILY_CLIENT_LIMIT = Math.max(20, parseInt(process.env.AI_DAILY_CLIENT_LIMIT || '300', 10) || 300);
+
+async function checkDailyAiQuota(user) {
+  if (!user || user.role === 'ADMIN') return { allowed: true };
+  const clientId = user.clients?.[0] || null;
+  const [userRes, clientRes] = await Promise.all([
+    pool.query(
+      `SELECT COUNT(*)::int AS cnt FROM audit_logs
+       WHERE user_id = $1 AND module = 'ia' AND action = 'ai_generated' AND created_at >= NOW() - interval '24 hours'`,
+      [user.id]
+    ),
+    clientId
+      ? pool.query(
+          `SELECT COUNT(*)::int AS cnt FROM audit_logs
+           WHERE client_id = $1 AND module = 'ia' AND action = 'ai_generated' AND created_at >= NOW() - interval '24 hours'`,
+          [clientId]
+        )
+      : Promise.resolve({ rows: [{ cnt: 0 }] }),
+  ]);
+  if ((userRes.rows[0]?.cnt || 0) >= AI_DAILY_USER_LIMIT) {
+    return { allowed: false, message: `Limite diário de ${AI_DAILY_USER_LIMIT} requisições de IA por usuário atingido.` };
+  }
+  if (clientId && (clientRes.rows[0]?.cnt || 0) >= AI_DAILY_CLIENT_LIMIT) {
+    return { allowed: false, message: `Limite diário de ${AI_DAILY_CLIENT_LIMIT} requisições de IA da empresa atingido.` };
+  }
+  return { allowed: true };
+}
 
 function clampNumber(value, min, max, fallback) {
   const num = Number(value);
@@ -146,6 +174,11 @@ async function generate(req, res) {
     if (prompt.length > 50000) return res.status(400).json({ error: 'Prompt muito longo.' });
     if (systemPrompt && (typeof systemPrompt !== 'string' || systemPrompt.length > 10000)) {
       return res.status(400).json({ error: 'System prompt inválido ou muito longo.' });
+    }
+
+    const quota = await checkDailyAiQuota(req.user);
+    if (!quota.allowed) {
+      return res.status(429).json({ error: quota.message, code: 'AI_QUOTA_EXCEEDED' });
     }
 
     const row = await loadConfigRow();

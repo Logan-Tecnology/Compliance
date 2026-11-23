@@ -1,3 +1,4 @@
+const crypto = require('crypto');
 const express = require('express');
 const cors = require('cors');
 const cookieParser = require('cookie-parser');
@@ -13,9 +14,29 @@ app.disable('x-powered-by');
 app.set('trust proxy', 1);
 
 app.use((req, res, next) => {
+  const reqId = req.get('x-request-id') || crypto.randomUUID();
+  req.requestId = reqId;
+  res.setHeader('X-Request-Id', reqId);
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('X-Frame-Options', 'SAMEORIGIN');
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+
+  const startedAt = Date.now();
+  res.on('finish', () => {
+    const durationMs = Date.now() - startedAt;
+    if (res.statusCode >= 500 || durationMs >= 1500) {
+      console.warn(JSON.stringify({
+        level: res.statusCode >= 500 ? 'error' : 'warn',
+        type: res.statusCode >= 500 ? 'http_5xx' : 'slow_request',
+        requestId: reqId,
+        method: req.method,
+        path: req.originalUrl,
+        status: res.statusCode,
+        durationMs,
+        userId: req.user?.id || null,
+      }));
+    }
+  });
   next();
 });
 
@@ -35,7 +56,7 @@ if (require.main === module) {
     .then(() => {
       const server = app.listen(env.port, () => console.log(`[API] ${env.appName} executando na porta ${env.port}`));
 
-      // Limpeza periódica de sessões e tokens de redefinição expirados
+      // Limpeza periódica de sessões expiradas/inativas e tokens antigos
       setTimeout(() => cleanupExpiredTokens(), 30 * 1000).unref();
       setInterval(() => cleanupExpiredTokens(), 6 * 60 * 60 * 1000).unref();
 

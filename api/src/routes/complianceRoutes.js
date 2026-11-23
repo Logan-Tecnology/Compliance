@@ -47,10 +47,18 @@ function handleUpload(req, res, next) {
   });
 }
 
-// Rotas de sincronização de estado (com locking otimista e governança RBAC)
+// Rotas de sincronização de estado (PUT completo + PATCH granular por seção sem conflito 409)
 router.get('/:clientId/state', authenticate, requireClientAccess(), complianceController.getState);
 router.put('/:clientId/state', authenticate, requireClientAccess(), verifyCsrf, complianceController.saveState);
+router.patch('/:clientId/state', authenticate, requireClientAccess(), verifyCsrf, complianceController.patchState);
 router.post('/:clientId/reset', authenticate, requireClientAccess(), requireRole('ADMIN'), verifyCsrf, complianceController.resetState);
+
+// Operações atômicas de alta concorrência (100+ colaboradores simultâneos, sem conflito 409)
+router.post('/:clientId/documents/:docId/acknowledge', authenticate, requireClientAccess(), verifyCsrf, complianceController.acknowledgeDocument);
+router.get('/:clientId/documents/:docId/revisions', authenticate, requireClientAccess(), complianceController.listDocumentRevisions);
+router.post('/:clientId/tasks/:taskId/complete', authenticate, requireClientAccess(), verifyCsrf, complianceController.completeTask);
+router.post('/:clientId/trainings/:trainingId/submit', authenticate, requireClientAccess(), verifyCsrf, complianceController.submitTraining);
+router.post('/:clientId/delegations/:delegationId/deliver', authenticate, requireClientAccess(), verifyCsrf, complianceController.deliverDelegation);
 
 // Trilha de auditoria imutável do cliente (PostgreSQL append-only)
 router.get('/:clientId/audit-logs', authenticate, requireClientAccess(), requireRole('ADMIN', 'GESTOR', 'AUDITOR'), complianceController.listAuditLogs);
@@ -65,7 +73,7 @@ router.get('/:clientId/smtp', authenticate, requireClientAccess(), requireRole('
 router.put('/:clientId/smtp', authenticate, requireClientAccess(), requireRole('ADMIN', 'GESTOR'), verifyCsrf, complianceController.saveSmtpConfig);
 router.post('/:clientId/test-email', authenticate, requireClientAccess(), requireRole('ADMIN', 'GESTOR'), verifyCsrf, emailTestLimiter, complianceController.testEmail);
 
-// Rotas de Storage R2 separadas por pastas de cada cliente (CSRF validado ANTES do upload)
+// Rotas de Storage R2 separadas por pastas de cada cliente (CSRF + magic bytes)
 router.post('/:clientId/upload', authenticate, requireClientAccess(), verifyCsrf, uploadLimiter, handleUpload, complianceController.uploadFile);
 router.get('/:clientId/files', authenticate, requireClientAccess(), complianceController.listFiles);
 router.get('/:clientId/file/:key(*)', authenticate, requireClientAccess(), complianceController.getFile);

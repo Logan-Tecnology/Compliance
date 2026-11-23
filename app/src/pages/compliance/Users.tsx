@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { Download, Upload, UserPlus, Users as UsersIcon, Mail, Clock, Pencil, Copy, X, LogIn, Send, Building2, UserX, UserCheck, Building } from 'lucide-react';
+import { Download, Upload, UserPlus, Users as UsersIcon, Mail, Clock, Pencil, Copy, X, Send, Building2, UserX, UserCheck, Building } from 'lucide-react';
 import { useStore, useData, fmtDate, fmtLong, todayISO, addDays } from '@/store/complianceStore';
 import { useAuth } from '@/store/AuthContext';
 import { Badge, Button, Card, Confirm, cx, Field, Modal, PageHeader } from '@/components/compliance/ui';
@@ -19,7 +19,7 @@ export { downloadCSV };
 
 export default function Users() {
   const d = useData();
-  const { update, log, toast, setState, state, reload } = useStore();
+  const { update, log, toast, reload } = useStore();
   const { isRole } = useAuth();
   const nav = useNavigate();
   const { selectedClient } = useActiveClient();
@@ -33,7 +33,6 @@ export default function Users() {
   const [depts, setDepts] = useState<User | null>(null);
   const [toggle, setToggle] = useState<User | null>(null);
   const [cancel, setCancel] = useState<User | null>(null);
-  const [impersonate, setImpersonate] = useState<User | null>(null);
   const [inviting, setInviting] = useState(false);
 
   const members = d.users.filter(u => u.status !== 'convite');
@@ -162,7 +161,6 @@ export default function Users() {
               <div className="flex items-center gap-1 text-xs text-slate-400"><Clock className="h-3 w-3" />{fmtLong(u.lastActivity)}</div>
             </div>
             <div className="flex gap-4 text-slate-400">
-              <button title="Acessar como este usuário" disabled={u.status !== 'ativo'} onClick={() => setImpersonate(u)} className="hover:text-blue-600 disabled:opacity-30"><LogIn className="h-4 w-4" /></button>
               <button title="Reenviar acesso por e-mail" onClick={async () => {
                 if (!selectedClient?.id) return;
                 try {
@@ -215,9 +213,6 @@ export default function Users() {
         }} />
       <Confirm open={!!cancel} onClose={() => setCancel(null)} danger confirmLabel="Cancelar convite" title="Cancelar convite?" message={<>O convite para <b>{cancel?.email}</b> será removido.</>}
         onConfirm={() => { if (!cancel) return; update(x => { x.users = x.users.filter(y => y.id !== cancel.id); }); log('Usuário', 'Convite cancelado'); toast('Convite cancelado'); }} />
-      <Confirm open={!!impersonate} onClose={() => setImpersonate(null)} confirmLabel="Acessar" title="Acessar como este usuário?"
-        message={<>Você verá o Portal do Colaborador exatamente como <b>{impersonate?.name}</b> vê. Para voltar, use "Sair" no menu do usuário e entre novamente.</>}
-        onConfirm={() => { if (!impersonate) return; log('Usuário', `Acesso como ${impersonate.email}`); setState(s => ({ ...s, session: { kind: 'user', accountId: null, tenantId: state.session.tenantId, userId: impersonate.id, impersonating: false } })); nav(['Administrador', 'Gestor'].includes(impersonate.role) ? '/' : '/user/painel'); }} />
     </div>
   );
 }

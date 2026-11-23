@@ -7,7 +7,8 @@ const emailService = require('../services/emailService');
 const smtpConfigService = require('../services/smtpConfigService');
 const auditService = require('../services/auditService');
 const { assertSafeExternalHost } = require('../services/urlSafetyService');
-const { generateToken, hashToken } = require('../middlewares/auth');
+const { DANGEROUS_MIME_PATTERN, validateUploadedFile } = require('../services/fileValidationService');
+const { isValidUuid, generateToken, hashToken } = require('../middlewares/auth');
 const { normalizeRole } = require('../middlewares/clientAccess');
 const env = require('../config/env');
 const { sanitizeString, sendSuccess, sendError } = require('../middlewares/validate');
@@ -16,24 +17,6 @@ const inviteService = require('../services/inviteService');
 function s3Commands() { return require('@aws-sdk/client-s3'); }
 
 const MAX_UPLOAD_BYTES = 50 * 1024 * 1024;
-
-const ALLOWED_UPLOAD_TYPES = {
-  '.pdf': 'application/pdf',
-  '.png': 'image/png',
-  '.jpg': 'image/jpeg',
-  '.jpeg': 'image/jpeg',
-  '.webp': 'image/webp',
-  '.gif': 'image/gif',
-  '.txt': 'text/plain; charset=utf-8',
-  '.csv': 'text/csv; charset=utf-8',
-  '.doc': 'application/msword',
-  '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-  '.xls': 'application/vnd.ms-excel',
-  '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-  '.ppt': 'application/vnd.ms-powerpoint',
-  '.pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
-  '.zip': 'application/zip',
-};
 
 const SAFE_INLINE_CONTENT_TYPES = new Set([
   'application/pdf',
@@ -44,27 +27,10 @@ const SAFE_INLINE_CONTENT_TYPES = new Set([
   'text/plain',
 ]);
 
-const DANGEROUS_MIME_PATTERN = /(html|svg|javascript|ecmascript|vbscript|x-sh|x-httpd-php|x-executable|application\/xml|text\/xml)/i;
-
 function sanitizarNome(str) {
   if (!str) return 'geral';
   return str.toString().normalize('NFD').replace(/[\u0300-\u036f]/g, '')
     .replace(/[^a-zA-Z0-9._-]/g, '_').replace(/_+/g, '_').replace(/^_+|_+$/g, '').trim() || 'geral';
-}
-
-function validateUploadFile(filename, providedMimeType) {
-  const ext = path.extname(String(filename || '')).toLowerCase();
-  const canonicalMime = ALLOWED_UPLOAD_TYPES[ext];
-  if (!canonicalMime) {
-    return {
-      valid: false,
-      error: 'Tipo de arquivo não permitido. Formatos aceitos: PDF, imagens (PNG/JPG/WEBP/GIF), Office (DOC/DOCX/XLS/XLSX/PPT/PPTX), CSV, TXT e ZIP.',
-    };
-  }
-  if (providedMimeType && DANGEROUS_MIME_PATTERN.test(String(providedMimeType))) {
-    return { valid: false, error: 'Tipo MIME não permitido por política de segurança.' };
-  }
-  return { valid: true, contentType: canonicalMime };
 }
 
 function gerarChaveCompliance({ clientId, folder, nomeArquivo }) {
@@ -82,6 +48,12 @@ function complianceProxyUrl(clientId, key) {
 
 function complianceObjectUrl(clientId, key) {
   return complianceProxyUrl(clientId, key);
+}
+
+function extractClientIp(req) {
+  const fwd = req.headers?.['x-forwarded-for'];
+  if (typeof fwd === 'string' && fwd.trim()) return fwd.split(',')[0].trim().slice(0, 64);
+  return String(req.ip || req.socket?.remoteAddress || '').slice(0, 64) || null;
 }
 
 async function getState(req, res) {
@@ -123,6 +95,7 @@ async function saveState(req, res) {
     return sendSuccess(res, {
       data: result.data,
       version: result.version,
+      sectionHashes: result.sectionHashes,
       updatedAt: result.updatedAt,
     });
   } catch (err) {
@@ -143,6 +116,154 @@ async function saveState(req, res) {
     }
     console.error('[ComplianceController:saveState]', err);
     return sendError(res, 'Erro ao salvar estado de compliance.', 500);
+  }
+}
+
+async function patchState(req, res) {
+  try {
+    const { clientId } = req.params;
+    const { patch, baseHashes } = req.body || {};
+    if (!clientId) return sendError(res, 'clientId é obrigatório.', 400);
+    if (!patch || typeof patch !== 'object') return sendError(res, 'O objeto patch é obrigatório.', 400);
+
+    const result = await complianceService.patchComplianceSections(clientId, patch, {
+      user: req.user,
+      baseHashes: baseHashes || null,
+    });
+
+    if (Array.isArray(result.changedKeys) && result.changedKeys.length > 0) {
+      await auditService.recordAudit({
+        req,
+        clientId,
+        module: 'sgi',
+        action: 'state_patched',
+        resourceType: 'compliance_state',
+        resourceId: clientId,
+        metadata: { version: result.version, changedSections: result.changedKeys },
+      });
+    }
+
+    return sendSuccess(res, {
+      version: result.version,
+      sectionHashes: result.sectionHashes,
+      updatedAt: result.updatedAt,
+    });
+  } catch (err) {
+    if (err.status) {
+      if (err.status === 403 || err.status === 409) {
+        await auditService.recordAudit({
+          req,
+          clientId: req.params.clientId,
+          module: 'sgi',
+          action: err.code === 'STATE_CONFLICT' ? 'state_conflict' : 'state_write_denied',
+          resourceType: 'compliance_state',
+          resourceId: req.params.clientId,
+          status: 'denied',
+          metadata: { code: err.code, details: err.details || null },
+        });
+      }
+      return sendError(res, err.message, err.status, err.details || null, err.code || 'ERROR');
+    }
+    console.error('[ComplianceController:patchState]', err);
+    return sendError(res, 'Erro ao atualizar seção de compliance.', 500);
+  }
+}
+
+async function acknowledgeDocument(req, res) {
+  try {
+    const { clientId, docId } = req.params;
+    const result = await complianceService.acknowledgeDocument(clientId, docId, req.user, extractClientIp(req));
+    await auditService.recordAudit({
+      req,
+      clientId,
+      module: 'documentos',
+      action: 'document_acknowledged',
+      resourceType: 'document',
+      resourceId: docId,
+      metadata: { code: result.documentCode, version: result.documentVersion, alreadyRead: result.alreadyRead },
+    });
+    return sendSuccess(res, result);
+  } catch (err) {
+    if (err.status) return sendError(res, err.message, err.status, err.details || null, err.code || 'ERROR');
+    console.error('[ComplianceController:acknowledgeDocument]', err);
+    return sendError(res, 'Erro ao confirmar leitura do documento.', 500);
+  }
+}
+
+async function listDocumentRevisions(req, res) {
+  try {
+    const { clientId, docId } = req.params;
+    const revisions = await complianceService.listDocumentRevisions(clientId, docId);
+    return sendSuccess(res, revisions);
+  } catch (err) {
+    console.error('[ComplianceController:listDocumentRevisions]', err);
+    return sendError(res, 'Erro ao carregar histórico de revisões.', 500);
+  }
+}
+
+async function completeTask(req, res) {
+  try {
+    const { clientId, taskId } = req.params;
+    const result = await complianceService.completeUserTask(clientId, taskId, req.user);
+    await auditService.recordAudit({
+      req,
+      clientId,
+      module: 'tarefas',
+      action: 'task_completed',
+      resourceType: 'task',
+      resourceId: taskId,
+      metadata: { title: result.task?.title || '' },
+    });
+    return sendSuccess(res, result);
+  } catch (err) {
+    if (err.status) return sendError(res, err.message, err.status, err.details || null, err.code || 'ERROR');
+    console.error('[ComplianceController:completeTask]', err);
+    return sendError(res, 'Erro ao concluir tarefa.', 500);
+  }
+}
+
+async function submitTraining(req, res) {
+  try {
+    const { clientId, trainingId } = req.params;
+    const result = await complianceService.submitTrainingAttempt(clientId, trainingId, req.body?.answers, req.user);
+    await auditService.recordAudit({
+      req,
+      clientId,
+      module: 'treinamentos',
+      action: result.passed ? 'training_passed' : 'training_failed',
+      resourceType: 'training',
+      resourceId: trainingId,
+      metadata: { title: result.trainingTitle, score: result.score, attempts: result.attempts },
+    });
+    return sendSuccess(res, result);
+  } catch (err) {
+    if (err.status) return sendError(res, err.message, err.status, err.details || null, err.code || 'ERROR');
+    console.error('[ComplianceController:submitTraining]', err);
+    return sendError(res, 'Erro ao registrar tentativa do treinamento.', 500);
+  }
+}
+
+async function deliverDelegation(req, res) {
+  try {
+    const { clientId, delegationId } = req.params;
+    const result = await complianceService.deliverDelegationEvidence(clientId, delegationId, req.body || {}, req.user);
+    await auditService.recordAudit({
+      req,
+      clientId,
+      module: 'delegacoes',
+      action: 'delegation_delivered',
+      resourceType: 'delegation',
+      resourceId: delegationId,
+      metadata: {
+        code: result.delegation?.code || null,
+        hasAttachment: Boolean(result.delegation?.attachmentKey),
+      },
+    });
+    return sendSuccess(res, result);
+  } catch (err) {
+    if (err.status) return sendError(res, err.message, err.status, err.details || null, err.code || 'ERROR');
+    console.error('[ComplianceController:deliverDelegation]', err);
+    return sendError(res, 'Erro ao enviar evidência da delegação.', 500);
   }
 }
 
@@ -220,6 +341,7 @@ async function sendInvite(req, res) {
 
 async function updateClientUser(req, res) {
   const { clientId, userId } = req.params;
+  if (!isValidUuid(userId)) return sendError(res, 'ID de usuário inválido.', 400);
   const actorRole = normalizeRole(req.user?.role);
 
   const fullName = req.body?.full_name !== undefined ? sanitizeString(req.body.full_name) : undefined;
@@ -252,7 +374,6 @@ async function updateClientUser(req, res) {
     const nextRole = mappedRole ?? target.role;
     const nextActive = isActive ?? target.is_active;
 
-    // GESTOR não pode editar um ADMIN nem promover ninguém a ADMIN
     if (actorRole !== 'ADMIN') {
       if (target.role === 'ADMIN') {
         await dbClient.query('ROLLBACK');
@@ -264,7 +385,6 @@ async function updateClientUser(req, res) {
       }
     }
 
-    // Impede desativar/rebaixar o último administrador ativo da plataforma
     if (target.role === 'ADMIN' && target.is_active && (nextRole !== 'ADMIN' || !nextActive)) {
       const adminsRes = await dbClient.query(
         "SELECT COUNT(*)::int AS total FROM users WHERE role = 'ADMIN' AND is_active = true AND id <> $1",
@@ -293,7 +413,6 @@ async function updateClientUser(req, res) {
       revokedSessions = del.rowCount || 0;
     }
 
-    // Sincroniza deptIds no JSONB do cliente se fornecido
     if (deptIds !== undefined) {
       const stateRes = await dbClient.query(
         'SELECT data FROM compliance_client_state WHERE client_id = $1 FOR UPDATE',
@@ -345,6 +464,7 @@ async function updateClientUser(req, res) {
 
 async function resendUserAccess(req, res) {
   const { clientId, userId } = req.params;
+  if (!isValidUuid(userId)) return sendError(res, 'ID de usuário inválido.', 400);
   try {
     const targetRes = await pool.query(
       `SELECT u.id, u.full_name, u.email, u.role, u.is_active, c.nome AS company_name
@@ -360,6 +480,7 @@ async function resendUserAccess(req, res) {
     if (!target.is_active) return sendError(res, 'Reative o usuário antes de reenviar as instruções de acesso.', 400);
 
     const token = generateToken();
+    await pool.query('UPDATE password_reset_tokens SET used_at = NOW() WHERE user_id = $1 AND used_at IS NULL', [target.id]);
     await pool.query(
       `INSERT INTO password_reset_tokens (user_id, token_hash, expires_at)
        VALUES ($1, $2, NOW() + interval '7 days')`,
@@ -453,7 +574,13 @@ async function uploadFile(req, res) {
     if (!fileSize) return sendError(res, 'O arquivo enviado está vazio.', 400);
     if (fileSize > MAX_UPLOAD_BYTES) return sendError(res, 'O arquivo deve ter até 50 MB.', 400);
 
-    const validation = validateUploadFile(filename, providedMimeType);
+    // Valida extensão, MIME e magic bytes reais do arquivo
+    const validation = await validateUploadedFile({
+      filename,
+      providedMimeType,
+      filePath: req.file?.path || null,
+      buffer: fileBuffer || null,
+    });
     if (!validation.valid) {
       return sendError(res, validation.error, 415, null, 'UNSUPPORTED_MEDIA_TYPE');
     }
@@ -711,6 +838,12 @@ async function testEmail(req, res) {
 module.exports = {
   getState,
   saveState,
+  patchState,
+  acknowledgeDocument,
+  listDocumentRevisions,
+  completeTask,
+  submitTraining,
+  deliverDelegation,
   listAuditLogs,
   sendInvite,
   updateClientUser,

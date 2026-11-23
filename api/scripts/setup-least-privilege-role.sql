@@ -32,9 +32,10 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON
   client_smtp_config
 TO compliance_app;
 
--- audit_logs é estritamente APPEND-ONLY (somente SELECT e INSERT)
+-- audit_logs, document_revisions e document_read_receipts são estritamente APPEND-ONLY (somente SELECT e INSERT)
 REVOKE ALL ON audit_logs FROM compliance_app;
 GRANT SELECT, INSERT ON audit_logs TO compliance_app;
+GRANT SELECT, INSERT ON document_revisions, document_read_receipts TO compliance_app;
 
 -- schema_migrations somente leitura para a aplicação
 GRANT SELECT ON schema_migrations TO compliance_app;
