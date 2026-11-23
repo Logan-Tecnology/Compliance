@@ -6,7 +6,18 @@ import { useActiveClient } from '@/store/ActiveClientContext';
 import { useAuth } from '@/store/AuthContext';
 import { complianceService } from '@/services/complianceService';
 
-const KEY_PREFIX = 'logan-compliance-client-';
+const LEGACY_STORAGE_PREFIX = 'logan-compliance-client-';
+
+function purgeLegacyLocalStorage() {
+  try {
+    const toDelete: string[] = [];
+    for (let i = 0; i < localStorage.length; i += 1) {
+      const key = localStorage.key(i);
+      if (key && key.startsWith(LEGACY_STORAGE_PREFIX)) toDelete.push(key);
+    }
+    toDelete.forEach((key) => localStorage.removeItem(key));
+  } catch {}
+}
 
 interface Toast { id: number; msg: string; kind: 'success' | 'error' | 'info'; }
 
@@ -96,6 +107,12 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   const isReady = selectedClient?.id ? readyClientId === selectedClient.id : !clientsLoading;
   const [toasts, setToasts] = useState<Toast[]>([]);
   const saveTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const versionByClientRef = useRef<Record<string, number>>({});
+
+  // Remove qualquer cache legado sensível do localStorage ao iniciar
+  useEffect(() => {
+    purgeLegacyLocalStorage();
+  }, []);
 
   // Carregar dados da API ao trocar de cliente
   useEffect(() => {
@@ -112,16 +129,18 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       try {
         const res = await complianceService.getState(selectedClient.id);
         if (cancelled) return;
+        if (typeof res?.version === 'number') {
+          versionByClientRef.current[selectedClient.id] = res.version;
+        }
 
         let clientData: TenantData;
         if (res?.data && Object.keys(res.data).length > 0) {
           clientData = normalizeClientData(res.data, selectedClient.nome, selectedClient.cnpj || undefined);
-          try {
-            localStorage.setItem(`${KEY_PREFIX}${selectedClient.id}`, JSON.stringify(clientData));
-          } catch {}
         } else {
           clientData = normalizeClientData(null, selectedClient.nome, selectedClient.cnpj || undefined);
-          complianceService.saveState(selectedClient.id, clientData).catch(() => {});
+          complianceService.saveState(selectedClient.id, clientData, versionByClientRef.current[selectedClient.id]).then((saved) => {
+            if (typeof saved?.version === 'number') versionByClientRef.current[selectedClient.id] = saved.version;
+          }).catch(() => {});
         }
 
         setState(s => ({
@@ -134,20 +153,8 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
           },
         }));
       } catch (err) {
-        console.warn('[ComplianceStore] Erro ao carregar da API, verificando cache local:', err);
-        const local = localStorage.getItem(`${KEY_PREFIX}${selectedClient.id}`);
-        let fallback = normalizeClientData(null, selectedClient.nome, selectedClient.cnpj || undefined);
-        if (local) {
-          try {
-            const parsed = JSON.parse(local);
-            // Rejeitar cache antigo que contenha usuários mockados legados
-            if (parsed && Array.isArray(parsed.users) && !parsed.users.some((u: { id?: string }) => u.id === 'u-andre' || u.id === 'u-andrecosta')) {
-              fallback = normalizeClientData(parsed, selectedClient.nome, selectedClient.cnpj || undefined);
-            } else {
-              localStorage.removeItem(`${KEY_PREFIX}${selectedClient.id}`);
-            }
-          } catch {}
-        }
+        console.warn('[ComplianceStore] Erro ao carregar estado da API:', err);
+        const fallback = normalizeClientData(null, selectedClient.nome, selectedClient.cnpj || undefined);
         setState(s => ({
           ...s,
           data: { ...s.data, [selectedClient.id]: fallback },
@@ -204,22 +211,38 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       const copy: TenantData = structuredClone(current);
       fn(copy);
 
-      // Salvar no localStorage de imediato
-      try {
-        localStorage.setItem(`${KEY_PREFIX}${tid}`, JSON.stringify(copy));
-      } catch {}
-
-      // Agendar persistência na API com debounce de 800ms
+      // Agendar persistência na API com debounce de 800ms e locking otimista (expectedVersion)
       if (saveTimeoutRef.current) clearTimeout(saveTimeoutRef.current);
       saveTimeoutRef.current = setTimeout(() => {
-        complianceService.saveState(tid, copy).catch(e => {
-          console.warn('[ComplianceStore] Erro ao sincronizar com backend:', e);
-        });
+        const expectedVersion = versionByClientRef.current[tid] ?? null;
+        complianceService.saveState(tid, copy, expectedVersion)
+          .then((saved) => {
+            if (typeof saved?.version === 'number') {
+              versionByClientRef.current[tid] = saved.version;
+            }
+          })
+          .catch((e: unknown) => {
+            const resp = (e as { response?: { status?: number; data?: { code?: string; error?: string } } })?.response;
+            if (resp?.status === 409 && resp?.data?.code === 'STATE_CONFLICT') {
+              toast('Outro usuário alterou os dados deste cliente. Recarregando versão mais recente...', 'error');
+              complianceService.getState(tid).then((latest) => {
+                if (typeof latest?.version === 'number') versionByClientRef.current[tid] = latest.version;
+                if (latest?.data) {
+                  const normalized = normalizeClientData(latest.data, selectedClient?.nome, selectedClient?.cnpj || undefined);
+                  setState(curr => ({ ...curr, data: { ...curr.data, [tid]: normalized } }));
+                }
+              }).catch(() => {});
+            } else if (resp?.status === 403) {
+              toast(resp?.data?.error || 'Seu perfil não tem permissão para salvar esta alteração.', 'error');
+            } else {
+              console.warn('[ComplianceStore] Erro ao sincronizar com backend:', e);
+            }
+          });
       }, 800);
 
       return { ...s, data: { ...s.data, [tid]: copy } };
     });
-  }, [selectedClient?.id, selectedClient?.nome, selectedClient?.cnpj, clientId]);
+  }, [selectedClient?.id, selectedClient?.nome, selectedClient?.cnpj, clientId, toast]);
 
   const log = useCallback((module: string, action: string, ref = '') => {
     update(d => {
@@ -244,6 +267,9 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     setReadyClientId(null);
     try {
       const res = await complianceService.getState(selectedClient.id);
+      if (typeof res?.version === 'number') {
+        versionByClientRef.current[selectedClient.id] = res.version;
+      }
       if (!res?.data) return;
       const clientData = normalizeClientData(res.data, selectedClient.nome, selectedClient.cnpj || undefined);
       setState(s => ({
@@ -255,9 +281,6 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
           userId: user?.id ? String(user.id) : (clientData.users[0]?.id || null),
         },
       }));
-      try {
-        localStorage.setItem(`${KEY_PREFIX}${selectedClient.id}`, JSON.stringify(clientData));
-      } catch {}
     } catch (err) {
       console.warn('[ComplianceStore] Erro ao recarregar dados do cliente:', err);
     } finally {
@@ -271,14 +294,14 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     setIsLoading(true);
     try {
       const res = await complianceService.resetState(selectedClient.id);
+      if (typeof res?.version === 'number') {
+        versionByClientRef.current[selectedClient.id] = res.version;
+      }
       const fresh = res?.data || loganTenant(selectedClient.nome);
       setState(s => ({
         ...s,
         data: { ...s.data, [selectedClient.id]: fresh },
       }));
-      try {
-        localStorage.setItem(`${KEY_PREFIX}${selectedClient.id}`, JSON.stringify(fresh));
-      } catch {}
       toast('Dados restaurados com base no banco de dados.', 'info');
     } catch {
       toast('Erro ao resetar dados.', 'error');

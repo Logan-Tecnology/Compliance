@@ -2,6 +2,17 @@ const pool = require('../config/database');
 const env = require('../config/env');
 const cryptoService = require('../services/cryptoService');
 const aiService = require('../services/aiService');
+const auditService = require('../services/auditService');
+const { assertSafeExternalUrl } = require('../services/urlSafetyService');
+
+const MAX_TOKENS_MIN = 64;
+const MAX_TOKENS_MAX = 8192;
+
+function clampNumber(value, min, max, fallback) {
+  const num = Number(value);
+  if (!Number.isFinite(num)) return fallback;
+  return Math.min(max, Math.max(min, num));
+}
 
 async function loadConfigRow() {
   const result = await pool.query('SELECT * FROM ai_config WHERE id = $1', ['default']);
@@ -31,6 +42,11 @@ async function saveConfig(req, res) {
     const { provider, model, apiKey, endpoint, temperature, max_tokens, custom_settings } = req.body || {};
     if (!provider || !model) return res.status(400).json({ error: 'Provedor e modelo são obrigatórios.' });
 
+    let safeEndpoint = null;
+    if (endpoint && String(endpoint).trim()) {
+      safeEndpoint = await assertSafeExternalUrl(String(endpoint).trim(), 'Endpoint de IA');
+    }
+
     const current = await loadConfigRow();
     let encrypted = current?.encrypted_api_key || null;
     let iv = current?.iv || null;
@@ -42,6 +58,9 @@ async function saveConfig(req, res) {
       authTag = enc.authTag;
     }
     if (!encrypted) return res.status(400).json({ error: 'Informe a chave de API.' });
+
+    const safeTemp = clampNumber(temperature, 0, 2, 0.7);
+    const safeMaxTokens = Math.round(clampNumber(max_tokens, MAX_TOKENS_MIN, MAX_TOKENS_MAX, 4096));
 
     await pool.query(
       `INSERT INTO ai_config (id, provider, model, encrypted_api_key, iv, auth_tag, endpoint, temperature, max_tokens, custom_settings, updated_at)
@@ -57,10 +76,19 @@ async function saveConfig(req, res) {
          max_tokens = EXCLUDED.max_tokens,
          custom_settings = EXCLUDED.custom_settings,
          updated_at = NOW()`,
-      [provider, model, encrypted, iv, authTag, endpoint || null, Number(temperature) || 0.7, Number(max_tokens) || 4096, JSON.stringify(custom_settings || {})]
+      [provider, model, encrypted, iv, authTag, safeEndpoint, safeTemp, safeMaxTokens, JSON.stringify(custom_settings || {})]
     );
+    await auditService.recordAudit({
+      req,
+      module: 'ia',
+      action: 'ai_config_updated',
+      resourceType: 'ai_config',
+      resourceId: 'default',
+      metadata: { provider, model, hasCustomEndpoint: Boolean(safeEndpoint) },
+    });
     return res.json({ success: true, message: 'Configuração de IA salva.' });
   } catch (err) {
+    if (err.status) return res.status(err.status).json({ error: err.message });
     console.error('[AI:saveConfig]', err);
     return res.status(500).json({ error: 'Erro ao salvar configuração de IA.' });
   }
@@ -74,6 +102,9 @@ async function testConnection(req, res) {
     const effectiveModel = model || row?.model || env.ai.model;
     if (!effectiveModel) return res.status(400).json({ error: 'Informe o modelo.' });
 
+    const rawEndpoint = endpoint || row?.endpoint || env.ai.endpoint;
+    const safeEndpoint = rawEndpoint ? await assertSafeExternalUrl(String(rawEndpoint).trim(), 'Endpoint de IA') : null;
+
     let effectiveKey = apiKey;
     if (!effectiveKey) {
       if (!row?.encrypted_api_key) return res.status(400).json({ error: 'Nenhuma chave de API configurada.' });
@@ -84,16 +115,25 @@ async function testConnection(req, res) {
       effectiveProvider,
       effectiveModel,
       effectiveKey,
-      endpoint || row?.endpoint || env.ai.endpoint,
+      safeEndpoint,
       'Responda apenas: conexão ok.',
       'Você é um teste de conexão.',
       0,
       32
     );
+    await auditService.recordAudit({
+      req,
+      module: 'ia',
+      action: 'ai_connection_tested',
+      resourceType: 'ai_config',
+      resourceId: 'default',
+      metadata: { provider: effectiveProvider, model: effectiveModel },
+    });
     return res.json({ success: true, message: 'Conexão bem-sucedida.', resposta: answer });
   } catch (err) {
+    if (err.status) return res.status(err.status).json({ error: err.message });
     console.error('[AI:test]', err);
-    return res.status(502).json({ error: err.message || 'Falha na conexão com o provedor de IA.' });
+    return res.status(502).json({ error: 'Falha na conexão com o provedor de IA.' });
   }
 }
 
@@ -104,6 +144,9 @@ async function generate(req, res) {
       return res.status(400).json({ error: 'Prompt é obrigatório.' });
     }
     if (prompt.length > 50000) return res.status(400).json({ error: 'Prompt muito longo.' });
+    if (systemPrompt && (typeof systemPrompt !== 'string' || systemPrompt.length > 10000)) {
+      return res.status(400).json({ error: 'System prompt inválido ou muito longo.' });
+    }
 
     const row = await loadConfigRow();
     if (!row?.encrypted_api_key && !env.ai.apiKey) {
@@ -113,6 +156,9 @@ async function generate(req, res) {
       ? cryptoService.decryptText(row.encrypted_api_key, row.iv, row.auth_tag)
       : env.ai.apiKey;
 
+    const safeTemp = clampNumber(temperature ?? row?.temperature, 0, 2, 0.7);
+    const safeMaxTokens = Math.round(clampNumber(maxTokens ?? row?.max_tokens, MAX_TOKENS_MIN, MAX_TOKENS_MAX, 4096));
+
     const result = await aiService.executarChamadaIa(
       row?.provider || env.ai.provider || 'openai',
       row?.model || env.ai.model,
@@ -120,9 +166,21 @@ async function generate(req, res) {
       row?.endpoint || env.ai.endpoint,
       prompt,
       systemPrompt || '',
-      Number(temperature ?? row?.temperature) || 0.7,
-      Number(maxTokens ?? row?.max_tokens) || 4096
+      safeTemp,
+      safeMaxTokens
     );
+    await auditService.recordAudit({
+      req,
+      clientId: req.user?.clients?.[0] || null,
+      module: 'ia',
+      action: 'ai_generated',
+      metadata: {
+        provider: row?.provider || env.ai.provider || 'openai',
+        model: row?.model || env.ai.model,
+        promptChars: prompt.length,
+        maxTokens: safeMaxTokens,
+      },
+    });
     return res.json({
       success: true,
       result,
@@ -130,8 +188,9 @@ async function generate(req, res) {
       model: row?.model || env.ai.model,
     });
   } catch (err) {
+    if (err.status) return res.status(err.status).json({ error: err.message });
     console.error('[AI:generate]', err);
-    return res.status(502).json({ error: err.message || 'Falha ao gerar resposta com IA.' });
+    return res.status(502).json({ error: 'Falha ao gerar resposta com IA.' });
   }
 }
 

@@ -137,24 +137,17 @@ Retorne EXCLUSIVAMENTE um objeto JSON com a seguinte estrutura:
           throw new Error('Resposta sem JSON válido');
         }
       } catch (aiErr) {
-        console.warn(`Análise por IA para ${f.name} retornou fallback:`, aiErr);
-        const del = candidates[(i * 7 + f.name.length) % Math.max(1, candidates.length)];
-        const coverage = 60 + ((f.size + i * 11) % 35);
-        processed.push({
-          file: f.name,
-          size: f.size,
-          type: typeGuess(f.name),
-          normId: del?.normId ?? norms[0]?.id ?? 1,
-          code: del?.code ?? '4.1',
-          title: del?.title ?? 'Requisito do SGI',
-          coverage,
-          gaps: coverage < 80 ? ['Revisão periódica pendente', 'Formalização de responsabilidades necessária'] : [],
-          accept: true,
-        });
+        console.warn(`Análise por IA falhou para ${f.name}:`, aiErr);
+        toast(`Falha na análise por IA de "${f.name}". Verifique a configuração de IA e tente novamente.`, 'error');
       }
     }
 
     setProgress(100);
+    if (processed.length === 0) {
+      setStep('Upload');
+      toast('Nenhum documento pôde ser analisado pela IA. Nenhum dado fictício foi gerado.', 'error');
+      return;
+    }
     setResults(processed);
     setStep('Revisão');
   };

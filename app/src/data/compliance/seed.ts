@@ -1,7 +1,5 @@
 import type { AppState, TenantData, DocType, JourneyStep, CompanyProfile } from '@/types/compliance';
 
-export const DEMO_PASSWORD = 'Logan@2026';
-
 const sections = () => [
   { name: 'Painel de controle (código, versão, aprovação)', on: true, locked: true },
   { name: 'Histórico de revisões', on: true, locked: true },

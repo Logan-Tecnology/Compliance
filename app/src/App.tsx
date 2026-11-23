@@ -66,6 +66,12 @@ function Protected() {
   return <Outlet />;
 }
 
+function RequireRole({ roles, fallback = '/' }: { roles: string[]; fallback?: string }) {
+  const { isRole } = useAuth();
+  if (!isRole(...roles)) return <Navigate to={fallback} replace />;
+  return <Outlet />;
+}
+
 function NotFound() {
   return (
     <div className="mx-auto max-w-xl p-8 text-center">
@@ -102,10 +108,6 @@ export default function App() {
                   <Route path="norms" element={<Norms />} />
                   <Route path="norms/:id" element={<NormHub />} />
                   <Route path="certification-journey" element={<Journey />} />
-                  <Route path="departments" element={<Departments />} />
-                  <Route path="users" element={<Users />} />
-                  <Route path="doc-config" element={<DocConfig />} />
-                  <Route path="approval-flows" element={<ApprovalFlows />} />
                   <Route path="delegations" element={<Delegations />} />
                   <Route path="audits" element={<Audits />} />
                   <Route path="audits/:id" element={<AuditDetail />} />
@@ -119,15 +121,29 @@ export default function App() {
                   <Route path="qualidade" element={<Quality />} />
                   <Route path="support" element={<Support />} />
                   <Route path="help" element={<Help />} />
-                  <Route path="settings" element={<Settings />} />
-                  <Route path="email-templates" element={<EmailTemplates />} />
-                  <Route path="smtp-settings" element={<SmtpSettings />} />
                   <Route path="suppliers" element={<Suppliers />} />
                   <Route path="interested-parties" element={<InterestedParties />} />
                   <Route path="action-plans" element={<ActionPlans />} />
-                  <Route path="activity-log" element={<ActivityLog />} />
-                  <Route path="admin" element={<Admin />} />
-                  <Route path="legacy-import" element={<LegacyImport />} />
+
+                  <Route element={<RequireRole roles={['ADMIN', 'GESTOR', 'AUDITOR']} fallback="/user/painel" />}>
+                    <Route path="activity-log" element={<ActivityLog />} />
+                  </Route>
+
+                  <Route element={<RequireRole roles={['ADMIN', 'GESTOR']} fallback="/user/painel" />}>
+                    <Route path="departments" element={<Departments />} />
+                    <Route path="users" element={<Users />} />
+                    <Route path="doc-config" element={<DocConfig />} />
+                    <Route path="approval-flows" element={<ApprovalFlows />} />
+                    <Route path="settings" element={<Settings />} />
+                    <Route path="email-templates" element={<EmailTemplates />} />
+                    <Route path="smtp-settings" element={<SmtpSettings />} />
+                    <Route path="legacy-import" element={<LegacyImport />} />
+                  </Route>
+
+                  <Route element={<RequireRole roles={['ADMIN']} fallback="/" />}>
+                    <Route path="admin" element={<Admin />} />
+                  </Route>
+
                   <Route path="user/painel" element={<MyPanel />} />
                   <Route path="user/tasks" element={<MyTasks />} />
                   <Route path="user/documents" element={<MyDocuments />} />

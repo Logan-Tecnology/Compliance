@@ -1,6 +1,7 @@
 const pool = require('../config/database');
 const env = require('../config/env');
 const emailService = require('../services/emailService');
+const auditService = require('../services/auditService');
 const {
   hashPassword,
   comparePassword,
@@ -10,6 +11,9 @@ const {
   setSessionCookie,
   clearSessionCookie,
 } = require('../middlewares/auth');
+
+// Hash dummy (bcrypt 12 rounds) usado para uniformizar o tempo de resposta em logins inválidos.
+const DUMMY_PASSWORD_HASH = '$2a$12$C6UzMDM.H6dfI/f/IKcEeO7H5j.0uI8pA7e7v6j.0uI8pA7e7v6jK';
 
 function serializeUser(user) {
   return {
@@ -36,10 +40,29 @@ async function login(req, res) {
     );
     const user = result.rows[0];
     if (!user || !user.is_active) {
+      await comparePassword(String(password), DUMMY_PASSWORD_HASH).catch(() => {});
+      await auditService.recordAudit({
+        req,
+        user: user ? { id: user.id, full_name: user.full_name, email: user.email, role: user.role } : { email: String(email).trim().toLowerCase() },
+        module: 'autenticacao',
+        action: 'login_failed',
+        status: 'failed',
+        metadata: { reason: user ? 'inactive_user' : 'invalid_credentials' },
+      });
       return res.status(401).json({ error: 'E-mail ou senha incorretos.' });
     }
-    const valid = await comparePassword(password, user.password_hash);
-    if (!valid) return res.status(401).json({ error: 'E-mail ou senha incorretos.' });
+    const valid = await comparePassword(String(password), user.password_hash);
+    if (!valid) {
+      await auditService.recordAudit({
+        req,
+        user: { id: user.id, full_name: user.full_name, email: user.email, role: user.role },
+        module: 'autenticacao',
+        action: 'login_failed',
+        status: 'failed',
+        metadata: { reason: 'wrong_password' },
+      });
+      return res.status(401).json({ error: 'E-mail ou senha incorretos.' });
+    }
 
     const token = generateToken();
     const csrfToken = generateToken();
@@ -52,6 +75,14 @@ async function login(req, res) {
 
     setSessionCookie(res, token, Boolean(rememberMe));
     const clients = await pool.query('SELECT client_id FROM user_clients WHERE user_id = $1', [user.id]);
+    await auditService.recordAudit({
+      req,
+      clientId: clients.rows[0]?.client_id || null,
+      user: { id: user.id, full_name: user.full_name, email: user.email, role: user.role },
+      module: 'autenticacao',
+      action: 'login_success',
+      metadata: { rememberMe: Boolean(rememberMe) },
+    });
     return res.json({
       message: 'Login realizado com sucesso.',
       user: serializeUser({ ...user, clients: clients.rows.map((r) => r.client_id) }),
@@ -73,6 +104,12 @@ async function me(req, res) {
 async function logout(req, res) {
   try {
     if (req.session?.id) await pool.query('DELETE FROM sessions WHERE id = $1', [req.session.id]);
+    await auditService.recordAudit({
+      req,
+      clientId: req.user?.clients?.[0] || null,
+      module: 'autenticacao',
+      action: 'logout',
+    });
     clearSessionCookie(res);
     return res.json({ message: 'Sessão encerrada.' });
   } catch (err) {
@@ -94,8 +131,25 @@ async function changePassword(req, res) {
     const valid = await comparePassword(currentPassword || '', result.rows[0].password_hash);
     if (!valid) return res.status(400).json({ error: 'Senha atual incorreta.' });
 
-    await pool.query('UPDATE users SET password_hash = $1, updated_at = NOW() WHERE id = $2', [await hashPassword(newPassword), req.user.id]);
-    await pool.query('DELETE FROM sessions WHERE user_id = $1 AND id <> $2', [req.user.id, req.session.id]);
+    const newHash = await hashPassword(newPassword);
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      await client.query('UPDATE users SET password_hash = $1, updated_at = NOW() WHERE id = $2', [newHash, req.user.id]);
+      await client.query('DELETE FROM sessions WHERE user_id = $1 AND id <> $2', [req.user.id, req.session.id]);
+      await client.query('COMMIT');
+    } catch (txErr) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw txErr;
+    } finally {
+      client.release();
+    }
+    await auditService.recordAudit({
+      req,
+      clientId: req.user?.clients?.[0] || null,
+      module: 'autenticacao',
+      action: 'password_changed',
+    });
     return res.json({ message: 'Senha alterada com sucesso.' });
   } catch (err) {
     console.error('[AUTH:changePassword]', err);
@@ -137,23 +191,42 @@ async function resetPassword(req, res) {
   const strength = validatePasswordStrength(newPassword);
   if (!strength.valid) return res.status(400).json({ error: strength.message });
 
+  const newHash = await hashPassword(newPassword);
+  const client = await pool.connect();
   try {
-    const result = await pool.query(
-      `SELECT id, user_id FROM password_reset_tokens
+    await client.query('BEGIN');
+    // Consome o token de forma atômica para impedir reutilização concorrente (TOCTOU)
+    const claimed = await client.query(
+      `UPDATE password_reset_tokens
+       SET used_at = NOW()
        WHERE token_hash = $1 AND used_at IS NULL AND expires_at > NOW()
-       LIMIT 1`,
+       RETURNING id, user_id`,
       [hashToken(token)]
     );
-    if (!result.rows.length) return res.status(400).json({ error: 'Link inválido ou expirado.' });
+    if (!claimed.rows.length) {
+      await client.query('ROLLBACK');
+      return res.status(400).json({ error: 'Link inválido ou expirado.' });
+    }
 
-    const row = result.rows[0];
-    await pool.query('UPDATE users SET password_hash = $1, updated_at = NOW() WHERE id = $2', [await hashPassword(newPassword), row.user_id]);
-    await pool.query('UPDATE password_reset_tokens SET used_at = NOW() WHERE id = $1', [row.id]);
-    await pool.query('DELETE FROM sessions WHERE user_id = $1', [row.user_id]);
+    const row = claimed.rows[0];
+    await client.query('UPDATE users SET password_hash = $1, updated_at = NOW() WHERE id = $2', [newHash, row.user_id]);
+    await client.query('DELETE FROM sessions WHERE user_id = $1', [row.user_id]);
+    await client.query('COMMIT');
+    await auditService.recordAudit({
+      req,
+      user: { id: row.user_id },
+      module: 'autenticacao',
+      action: 'password_reset_completed',
+      resourceType: 'user',
+      resourceId: row.user_id,
+    });
     return res.json({ message: 'Senha redefinida com sucesso.' });
   } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
     console.error('[AUTH:resetPassword]', err);
     return res.status(500).json({ error: 'Erro ao redefinir senha.' });
+  } finally {
+    client.release();
   }
 }
 

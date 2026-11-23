@@ -1,13 +1,18 @@
+const { assertSafeExternalUrl } = require('./urlSafetyService');
+
 async function executarChamadaIa(provider, model, apiKey, endpoint, userPrompt, systemPrompt = '', temperature = 0.7, maxTokens = 4096, settings = {}) {
   provider = (provider || 'openai').toLowerCase();
   const timeoutMs = Math.min(120000, Math.max(5000, Number(settings.requestTimeoutMs) || 45000));
   const requestOptions = { signal: AbortSignal.timeout(timeoutMs) };
 
-  // 1. Google Gemini (API Nativa do Gemini)
+  if (endpoint) {
+    await assertSafeExternalUrl(String(endpoint), 'Endpoint de IA');
+  }
+
+  // 1. Google Gemini (API Nativa do Gemini — chave enviada via header, nunca na querystring)
   if (provider === 'google' || provider === 'gemini') {
-    const geminiUrl = endpoint || `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${apiKey}`;
-    const url = geminiUrl.includes('?') ? `${geminiUrl}` : `${geminiUrl}?key=${apiKey}`;
-    
+    const geminiUrl = endpoint || `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
+
     const parts = [{ text: (systemPrompt ? `${systemPrompt}\n\n` : '') + userPrompt }];
     if (Array.isArray(settings.images)) {
       for (const img of settings.images) {
@@ -34,16 +39,20 @@ async function executarChamadaIa(provider, model, apiKey, endpoint, userPrompt, 
       }
     };
 
-    const resp = await fetch(url, {
+    const resp = await fetch(geminiUrl, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        'x-goog-api-key': apiKey,
+      },
       body: JSON.stringify(body),
       ...requestOptions
     });
 
     if (!resp.ok) {
-      const errText = await resp.text();
-      throw new Error(`Erro Gemini (${resp.status}): ${errText}`);
+      const errText = await resp.text().catch(() => '');
+      console.error(`[AI:gemini] HTTP ${resp.status}: ${errText.slice(0, 300)}`);
+      throw new Error(`Provedor Gemini retornou erro HTTP ${resp.status}.`);
     }
 
     const data = await resp.json();
@@ -94,15 +103,16 @@ async function executarChamadaIa(provider, model, apiKey, endpoint, userPrompt, 
     });
 
     if (!resp.ok) {
-      const errText = await resp.text();
-      throw new Error(`Erro Claude (${resp.status}): ${errText}`);
+      const errText = await resp.text().catch(() => '');
+      console.error(`[AI:claude] HTTP ${resp.status}: ${errText.slice(0, 300)}`);
+      throw new Error(`Provedor Anthropic retornou erro HTTP ${resp.status}.`);
     }
 
     const data = await resp.json();
     return data?.content?.[0]?.text || '';
   }
 
-  // 3. OpenAI e compatíveis (Groq, DeepSeek, Ollama, vLLM, Custom)
+  // 3. OpenAI e compatíveis (Groq, DeepSeek, Custom)
   let baseUrl = endpoint;
   if (!baseUrl) {
     if (provider === 'groq') baseUrl = 'https://api.groq.com/openai/v1/chat/completions';
@@ -154,8 +164,9 @@ async function executarChamadaIa(provider, model, apiKey, endpoint, userPrompt, 
   });
 
   if (!resp.ok) {
-    const errText = await resp.text();
-    throw new Error(`Erro API ${provider} (${resp.status}): ${errText}`);
+    const errText = await resp.text().catch(() => '');
+    console.error(`[AI:${provider}] HTTP ${resp.status}: ${errText.slice(0, 300)}`);
+    throw new Error(`Provedor de IA (${provider}) retornou erro HTTP ${resp.status}.`);
   }
 
   const data = await resp.json();

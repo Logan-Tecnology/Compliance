@@ -1,7 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { FileText, ChevronRight, ShieldCheck, CheckCircle2, Building2, User as UserIcon, Mail, Server, Eye, EyeOff, Send, Palette, Upload, RefreshCw, Bell, TrendingUp, AlertTriangle, Info, History, ExternalLink } from 'lucide-react';
+import { FileText, ChevronRight, ShieldCheck, CheckCircle2, Building2, User as UserIcon, Mail, Server, Eye, EyeOff, Send, Palette, Upload, Bell, TrendingUp, AlertTriangle, Info } from 'lucide-react';
 import { useStore, useData } from '@/store/complianceStore';
+import { useActiveClient } from '@/store/ActiveClientContext';
+import { complianceService } from '@/services/complianceService';
 import { Button, Card, Confirm, cx, Field, Modal, Toggle } from '@/components/compliance/ui';
 import type { CompanyProfile } from '@/types/compliance';
 
@@ -18,17 +20,42 @@ const validCnpj = (v: string) => {
 export default function Settings() {
   const d = useData();
   const { update, log, toast, tenant } = useStore();
+  const { selectedClientId } = useActiveClient();
   const nav = useNavigate();
   const [c, setC] = useState<CompanyProfile>(() => structuredClone(d.company));
+  const [hasSmtpPassword, setHasSmtpPassword] = useState(false);
+  const [savingSmtp, setSavingSmtp] = useState(false);
   const [showPw, setShowPw] = useState(false);
   const [testOpen, setTestOpen] = useState(false);
   const [testTo, setTestTo] = useState('');
   const [testing, setTesting] = useState(false);
   const [cancelOpen, setCancelOpen] = useState(false);
   const [upgrade, setUpgrade] = useState(false);
-  const [verifying, setVerifying] = useState(false);
   const logoRef = useRef<HTMLInputElement>(null); const favRef = useRef<HTMLInputElement>(null);
   useEffect(() => { setC(structuredClone(d.company)); }, [d.company]);
+  useEffect(() => {
+    let cancelled = false;
+    if (!selectedClientId) return;
+    complianceService.getSmtpConfig(selectedClientId)
+      .then((cfg) => {
+        if (cancelled) return;
+        setHasSmtpPassword(Boolean(cfg.hasPassword));
+        setC((prev) => ({
+          ...prev,
+          smtp: {
+            enabled: Boolean(cfg.enabled),
+            host: cfg.host || '',
+            port: String(cfg.port || '587'),
+            security: cfg.security || 'STARTTLS (porta 587)',
+            user: cfg.user || '',
+            password: '',
+            from: cfg.from || '',
+          },
+        }));
+      })
+      .catch(() => {});
+    return () => { cancelled = true; };
+  }, [selectedClientId]);
   const complete = !!(d.company.name && d.company.cnpj && d.company.segment && d.company.size && d.company.elaborator.name && d.company.elaborator.role && d.company.approver.name && d.company.approver.role);
 
   const saveProfile = () => {
@@ -39,9 +66,31 @@ export default function Settings() {
     update(x => { x.company = { ...x.company, name: c.name.trim(), cnpj: c.cnpj, phone: c.phone, segment: c.segment, size: c.size, address: c.address, city: c.city, state: c.state, scope: c.scope, elaborator: c.elaborator, approver: c.approver }; x.firstSteps[0].done = true; });
     log('Perfil da Empresa', 'Perfil atualizado'); toast('Perfil da empresa salvo');
   };
-  const saveSmtp = () => {
+  const saveSmtp = async () => {
+    if (!selectedClientId) { toast('Selecione uma empresa', 'error'); return; }
     if (c.smtp.enabled && (!c.smtp.host || !c.smtp.port || !c.smtp.user || !c.smtp.from)) { toast('Preencha host, porta, usuário e remetente', 'error'); return; }
-    update(x => { x.company.smtp = c.smtp; }); log('SMTP', 'Configurações de e-mail salvas'); toast('Configurações de e-mail salvas');
+    setSavingSmtp(true);
+    try {
+      const persisted = await complianceService.saveSmtpConfig(selectedClientId, {
+        enabled: c.smtp.enabled,
+        host: c.smtp.host,
+        port: c.smtp.port,
+        security: c.smtp.security,
+        user: c.smtp.user,
+        password: c.smtp.password || undefined,
+        from: c.smtp.from,
+      });
+      setHasSmtpPassword(Boolean(persisted.hasPassword));
+      setC((prev) => ({ ...prev, smtp: { ...prev.smtp, password: '' } }));
+      update(x => { x.company.smtp = { enabled: persisted.enabled, host: persisted.host, port: persisted.port, security: persisted.security, user: persisted.user, password: '', from: persisted.from }; });
+      log('SMTP', 'Configurações de e-mail salvas com criptografia');
+      toast('Configurações de e-mail salvas com segurança');
+    } catch (err: unknown) {
+      const msg = (err as { response?: { data?: { error?: string } } })?.response?.data?.error || 'Falha ao salvar configurações SMTP';
+      toast(msg, 'error');
+    } finally {
+      setSavingSmtp(false);
+    }
   };
   const readFile = (f: File, field: 'logo' | 'favicon') => { if (f.size > 3 * 1024 * 1024) { toast('Arquivo acima de 3 MB', 'error'); return; } const r = new FileReader(); r.onload = () => setC(cc => ({ ...cc, whiteLabel: { ...cc.whiteLabel, [field]: String(r.result) } })); r.readAsDataURL(f); };
   const setAlert = (key: string, patch: Partial<CompanyProfile['alerts'][number]>) => setC(cc => ({ ...cc, alerts: cc.alerts.map(a => (a.key === key ? { ...a, ...patch } : a)) }));
@@ -50,34 +99,22 @@ export default function Settings() {
 
   return (
     <div className="max-w-[760px] space-y-6 p-6">
-      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+      <div className="grid grid-cols-1 gap-4">
         <button onClick={() => nav('/doc-config')} className="flex items-center gap-4 rounded-xl border border-indigo-200 bg-indigo-50/60 p-5 text-left hover:bg-indigo-50 transition-colors">
           <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-indigo-600 text-white"><FileText className="h-5 w-5" /></span>
           <div className="flex-1 min-w-0"><div className="font-semibold text-indigo-800">Documentos do SGI</div><div className="text-xs text-indigo-700">Prefixo, numeração, validade e tipo</div></div><ChevronRight className="h-4 w-4 shrink-0 text-indigo-400" />
         </button>
-
-        <a
-          href="/sgi-original"
-          target="_blank"
-          rel="noopener noreferrer"
-          className="flex items-center gap-4 rounded-xl border border-emerald-200 bg-emerald-50/60 p-5 text-left hover:bg-emerald-50 transition-colors group"
-        >
-          <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-emerald-600 text-white"><History className="h-5 w-5" /></span>
-          <div className="flex-1 min-w-0">
-            <div className="flex items-center gap-1.5 font-semibold text-emerald-800">
-              <span>SGI Original</span>
-              <span className="rounded bg-emerald-200 px-1.5 py-0.2 text-[9px] font-bold text-emerald-900">Protótipo</span>
-            </div>
-            <div className="text-xs text-emerald-700">Abrir versão original completa</div>
-          </div>
-          <ExternalLink className="h-4 w-4 shrink-0 text-emerald-400 group-hover:text-emerald-600 transition-colors" />
-        </a>
       </div>
 
       <Card className="p-6">
         <div className="mb-4 flex items-center gap-2 text-lg font-semibold"><ShieldCheck className="h-5 w-5 text-blue-600" />Segurança do acesso</div>
-        <div className="flex items-start gap-4"><div className="flex-1"><div className="font-medium">Verificação em duas etapas (código por e-mail)</div><p className="text-sm text-slate-500">Quando ligado, ao entrar cada usuário recebe um código de 6 dígitos no e-mail cadastrado e precisa digitá-lo para acessar. Reforça a segurança exigida em auditorias.</p></div>
-          <Toggle on={d.company.twoFactor} onChange={v => { if (v && !d.company.smtp.enabled) { toast('Ative o envio de e-mail (SMTP) antes de ligar a verificação em duas etapas', 'error'); return; } update(x => { x.company.twoFactor = v; }); log('Segurança', v ? 'Verificação em duas etapas ativada' : 'Verificação em duas etapas desativada'); toast(v ? 'Verificação em duas etapas ativada' : 'Verificação em duas etapas desativada'); }} /></div>
+        <div className="flex items-start justify-between gap-4">
+          <div className="flex-1">
+            <div className="font-medium">Verificação em duas etapas (2FA / TOTP ou código por e-mail)</div>
+            <p className="text-sm text-slate-500">Autenticação multifator está planejada no roadmap de segurança. Atualmente o acesso utiliza sessões HttpOnly com proteção CSRF, política de senha forte e bloqueio de força bruta.</p>
+          </div>
+          <span className="shrink-0 rounded-full bg-amber-100 px-2.5 py-1 text-xs font-semibold text-amber-800">Em breve</span>
+        </div>
       </Card>
 
       {complete ? <div className="flex gap-3 rounded-xl border border-green-200 bg-green-50 p-5"><CheckCircle2 className="h-5 w-5 text-green-600" /><div><div className="font-semibold text-green-800">Perfil completo! Seus documentos serão gerados com os dados da empresa.</div><div className="text-sm text-green-700">Nome da empresa, responsável e aprovador serão incluídos automaticamente no cabeçalho de todos os documentos.</div></div></div>
@@ -115,10 +152,10 @@ export default function Settings() {
           <Field label="Porta"><input className="input" value={c.smtp.port} onChange={e => smtp({ port: e.target.value.replace(/\D/g, '') })} /></Field>
           <Field label="Segurança"><select className="input" value={c.smtp.security} onChange={e => smtp({ security: e.target.value, port: e.target.value.includes('465') ? '465' : e.target.value.includes('587') ? '587' : '25' })}><option>SSL/TLS (porta 465)</option><option>STARTTLS (porta 587)</option><option>Nenhuma (porta 25)</option></select></Field>
           <Field label="Usuário (e-mail de login)"><input className="input" value={c.smtp.user} onChange={e => smtp({ user: e.target.value })} /></Field>
-          <Field label="Senha"><div className="relative"><input type={showPw ? 'text' : 'password'} className="input pr-10" value={c.smtp.password} onChange={e => smtp({ password: e.target.value })} /><button onClick={() => setShowPw(!showPw)} className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400">{showPw ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}</button></div></Field>
+          <Field label={hasSmtpPassword ? 'Senha (configurada)' : 'Senha'}><div className="relative"><input type={showPw ? 'text' : 'password'} className="input pr-10" value={c.smtp.password} placeholder={hasSmtpPassword ? '•••••••• (deixe em branco para manter)' : ''} onChange={e => smtp({ password: e.target.value })} /><button type="button" onClick={() => setShowPw(!showPw)} className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400">{showPw ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}</button></div></Field>
         </div>
         <Field label="E-mail remetente (From)" hint={'Ex: "Minha Empresa via Logan Compliance" <noreply@suaempresa.com>'}><input className="input" value={c.smtp.from} onChange={e => smtp({ from: e.target.value })} /></Field>
-        <div className="flex justify-end gap-2"><Button variant="outline" size="sm" onClick={() => { setTestTo(''); setTestOpen(true); }}><Send className="h-4 w-4" />Testar conexão</Button><Button size="sm" onClick={saveSmtp}>Salvar Configurações de E-mail</Button></div>
+        <div className="flex justify-end gap-2"><Button variant="outline" size="sm" onClick={() => { setTestTo(''); setTestOpen(true); }}><Send className="h-4 w-4" />Testar conexão</Button><Button size="sm" loading={savingSmtp} onClick={saveSmtp}>Salvar Configurações de E-mail</Button></div>
       </Card>
 
       <Card className="space-y-4 p-6">
@@ -138,9 +175,8 @@ export default function Settings() {
             {c.whiteLabel.favicon && <div className="mt-2 flex items-center gap-2"><img src={c.whiteLabel.favicon} className="h-5 w-5" /><span className="text-xs text-slate-400">pré-visualização</span></div>}
           </Field>
         </div>
-        <Field label="Domínio Personalizado" hint="Seus colaboradores acessarão a plataforma por este endereço"><div className="flex gap-2"><input className="input font-mono" value={c.whiteLabel.domain} onChange={e => setC({ ...c, whiteLabel: { ...c.whiteLabel, domain: e.target.value.toLowerCase().trim() } })} placeholder="compliance.suaempresa.com.br" /><Button variant="outline" loading={verifying} onClick={() => { setVerifying(true); setTimeout(() => { setVerifying(false); toast(/^[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(c.whiteLabel.domain) ? 'DNS verificado' : 'Domínio inválido', /^[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(c.whiteLabel.domain) ? 'success' : 'error'); }, 900); }}>{!verifying && <RefreshCw className="h-4 w-4" />}</Button></div></Field>
-        {/^[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(c.whiteLabel.domain) ? <div className="flex items-center gap-2 rounded-lg border border-green-200 bg-green-50 px-4 py-3 text-sm font-medium text-green-700"><CheckCircle2 className="h-4 w-4" />Domínio verificado e ativo!</div>
-          : c.whiteLabel.domain && <div className="flex items-center gap-2 rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-700"><Info className="h-4 w-4" />Crie um registro CNAME apontando para app.logancompliance.com.br e clique em verificar.</div>}
+        <Field label="Domínio Personalizado" hint="O apontamento de domínio personalizado é provisionado pela equipe de infraestrutura Logan (CNAME + certificado TLS)."><input className="input font-mono" value={c.whiteLabel.domain} onChange={e => setC({ ...c, whiteLabel: { ...c.whiteLabel, domain: e.target.value.toLowerCase().trim() } })} placeholder="compliance.suaempresa.com.br" /></Field>
+        {c.whiteLabel.domain && <div className="flex items-center gap-2 rounded-lg border border-blue-200 bg-blue-50 px-4 py-3 text-sm text-blue-800"><Info className="h-4 w-4 shrink-0" />Após salvar, solicite ao suporte Logan a validação do registro CNAME e emissão do certificado TLS para este domínio.</div>}
         <div className="flex justify-end"><Button size="sm" onClick={() => { if (!c.whiteLabel.platformName.trim()) { toast('Informe o nome da plataforma', 'error'); return; } update(x => { x.company.whiteLabel = c.whiteLabel; }); log('White-label', 'Aparência atualizada'); toast('Aparência salva'); }}>Salvar Aparência</Button></div>
       </Card>
 
@@ -173,7 +209,7 @@ export default function Settings() {
         <div className="flex items-center justify-between"><div><div className="font-medium">Cancelar conta</div><div className="text-xs text-slate-500">O cancelamento é processado pela equipe Logan Compliance em até 48h.</div></div><Button variant="outline" size="sm" className="border-red-200 text-red-600" onClick={() => setCancelOpen(true)}>Solicitar cancelamento</Button></div>
       </Card>
 
-      <Modal open={testOpen} onClose={() => setTestOpen(false)} title="Testar conexão SMTP" width="max-w-md" footer={<><Button variant="outline" onClick={() => setTestOpen(false)}>Cancelar</Button><Button loading={testing} disabled={!/^\S+@\S+\.\S+$/.test(testTo)} onClick={() => { setTesting(true); setTimeout(() => { setTesting(false); setTestOpen(false); if (!c.smtp.host || !c.smtp.user) toast('Falha na conexão: host ou usuário não informado', 'error'); else toast(`E-mail de teste enviado para ${testTo}`); }, 1200); }}><Send className="h-4 w-4" />Enviar teste</Button></>}>
+      <Modal open={testOpen} onClose={() => setTestOpen(false)} title="Testar conexão SMTP" width="max-w-md" footer={<><Button variant="outline" onClick={() => setTestOpen(false)}>Cancelar</Button><Button loading={testing} disabled={!selectedClientId || !/^\S+@\S+\.\S+$/.test(testTo)} onClick={async () => { if (!selectedClientId) return; setTesting(true); try { await complianceService.testEmail(selectedClientId, testTo, c.smtp.enabled ? c.smtp : null); toast(`E-mail de teste enviado para ${testTo}`); setTestOpen(false); } catch (err: unknown) { const msg = (err as { response?: { data?: { error?: string } } })?.response?.data?.error || 'Falha ao enviar e-mail de teste'; toast(msg, 'error'); } finally { setTesting(false); } }}><Send className="h-4 w-4" />Enviar teste</Button></>}>
         <Field label="E-mail de destino"><input type="email" className="input" value={testTo} onChange={e => setTestTo(e.target.value)} placeholder="seuemail@empresa.com" /></Field>
       </Modal>
       <Modal open={upgrade} onClose={() => setUpgrade(false)} title="Planos Logan Compliance" width="max-w-2xl" footer={<Button variant="outline" onClick={() => setUpgrade(false)}>Fechar</Button>}>

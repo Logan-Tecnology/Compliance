@@ -1,26 +1,119 @@
 import { useEffect, useState } from 'react';
 import { Server, CheckCircle2, Save, Send, ShieldCheck, Mail, Zap } from 'lucide-react';
-import { useStore, useData } from '@/store/complianceStore';
+import { useStore } from '@/store/complianceStore';
+import { useActiveClient } from '@/store/ActiveClientContext';
 import { Button, Card, cx, Toggle, Badge } from '@/components/compliance/ui';
-import { complianceService } from '@/services/complianceService';
+import { complianceService, type ClientSmtpConfig } from '@/services/complianceService';
+
+interface SmtpFormState {
+  enabled: boolean;
+  host: string;
+  port: string;
+  security: string;
+  user: string;
+  password: string;
+  from: string;
+  hasPassword: boolean;
+}
+
+const EMPTY_SMTP: SmtpFormState = {
+  enabled: false,
+  host: '',
+  port: '587',
+  security: 'STARTTLS (porta 587)',
+  user: '',
+  password: '',
+  from: '',
+  hasPassword: false,
+};
+
+function toFormState(cfg: ClientSmtpConfig): SmtpFormState {
+  return {
+    enabled: Boolean(cfg.enabled),
+    host: cfg.host || '',
+    port: String(cfg.port || '587'),
+    security: cfg.security || 'STARTTLS (porta 587)',
+    user: cfg.user || '',
+    password: '',
+    from: cfg.from || '',
+    hasPassword: Boolean(cfg.hasPassword),
+  };
+}
 
 export default function SmtpSettings() {
-  const d = useData();
   const { update, log, toast } = useStore();
-  const [s, setS] = useState(d.company.smtp);
+  const { selectedClientId } = useActiveClient();
+  const [s, setS] = useState<SmtpFormState>(EMPTY_SMTP);
+  const [initial, setInitial] = useState<SmtpFormState>(EMPTY_SMTP);
+  const [saving, setSaving] = useState(false);
   const [to, setTo] = useState('');
   const [sending, setSending] = useState(false);
 
   useEffect(() => {
-    setS(d.company.smtp);
-  }, [d.company.smtp]);
+    let cancelled = false;
+    if (!selectedClientId) return;
+    complianceService.getSmtpConfig(selectedClientId)
+      .then((cfg) => {
+        if (cancelled) return;
+        const form = toFormState(cfg);
+        setS(form);
+        setInitial(form);
+      })
+      .catch(() => {});
+    return () => { cancelled = true; };
+  }, [selectedClientId]);
 
   const ssl = s.security.includes('465');
-  const saved = JSON.stringify(s) === JSON.stringify(d.company.smtp);
+  const saved = JSON.stringify(s) === JSON.stringify(initial);
+
+  const handleSave = async () => {
+    if (!selectedClientId) {
+      toast('Selecione uma empresa antes de salvar o SMTP.', 'error');
+      return;
+    }
+    if (s.enabled && (!s.host || !s.port || !s.user || !s.from)) {
+      toast('Preencha host, porta, usuário e remetente para salvar.', 'error');
+      return;
+    }
+    setSaving(true);
+    try {
+      const persisted = await complianceService.saveSmtpConfig(selectedClientId, {
+        enabled: s.enabled,
+        host: s.host,
+        port: s.port,
+        security: s.security,
+        user: s.user,
+        password: s.password || undefined,
+        from: s.from,
+      });
+      const form = toFormState(persisted);
+      setS(form);
+      setInitial(form);
+      // Sincroniza apenas metadados não sensíveis (sem senha) no estado do cliente
+      update(x => {
+        x.company.smtp = {
+          enabled: persisted.enabled,
+          host: persisted.host,
+          port: persisted.port,
+          security: persisted.security,
+          user: persisted.user,
+          password: '',
+          from: persisted.from,
+        };
+      });
+      log('SMTP', 'Configurações SMTP criptografadas salvas');
+      toast('Configurações salvas com segurança!');
+    } catch (err: unknown) {
+      const message = (err as { response?: { data?: { error?: string } } })?.response?.data?.error
+        || 'Falha ao salvar configurações SMTP.';
+      toast(message, 'error');
+    } finally {
+      setSaving(false);
+    }
+  };
 
   return (
     <div className="mx-auto max-w-[680px] px-4 py-6">
-      {/* Cabeçalho */}
       <div className="mb-6 flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="flex items-center gap-2 text-xl font-bold text-slate-900 dark:text-white">
@@ -37,7 +130,6 @@ export default function SmtpSettings() {
         </Badge>
       </div>
 
-      {/* Banner de Status do Provedor Ativo (Resend) */}
       <Card className="mb-5 overflow-hidden border-emerald-200 bg-gradient-to-br from-emerald-50/60 via-white to-slate-50 p-5 dark:border-emerald-900/60 dark:from-emerald-950/20 dark:via-slate-900 dark:to-slate-900 shadow-sm">
         <div className="flex items-start gap-3.5">
           <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-emerald-100 text-emerald-700 dark:bg-emerald-900/50 dark:text-emerald-300">
@@ -76,7 +168,6 @@ export default function SmtpSettings() {
         </div>
       </Card>
 
-      {/* Switch de SMTP Próprio */}
       <div className={cx(
         'mb-4 flex items-center justify-between gap-3 rounded-xl border p-4 text-sm transition-all',
         s.enabled
@@ -103,13 +194,12 @@ export default function SmtpSettings() {
         <Toggle on={s.enabled} onChange={v => setS({ ...s, enabled: v })} />
       </div>
 
-      {/* Formulário de SMTP Próprio (Exibido quando ativado) */}
       {s.enabled && (
         <Card className="mb-4 space-y-4 p-5 animate-in fade-in-50 duration-200">
           <div className="border-b border-slate-100 dark:border-slate-800 pb-3">
             <h3 className="text-sm font-bold text-slate-900 dark:text-white">Credenciais do SMTP Próprio</h3>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-              Insira os dados do servidor de saída do seu provedor (ex.: Google Workspace, Microsoft 365, Amazon SES, Hostinger).
+              A senha é armazenada criptografada no servidor (AES-256-GCM) e nunca é retornada ao navegador.
             </p>
           </div>
 
@@ -142,10 +232,13 @@ export default function SmtpSettings() {
               />
             </div>
             <div>
-              <label className="mb-1 block text-[11px] font-bold uppercase text-slate-600 dark:text-slate-300">Senha / App Password</label>
+              <label className="mb-1 block text-[11px] font-bold uppercase text-slate-600 dark:text-slate-300">
+                Senha / App Password{s.hasPassword ? ' (configurada)' : ''}
+              </label>
               <input
                 type="password"
                 className="input w-full"
+                placeholder={s.hasPassword ? '•••••••• (deixe em branco para manter)' : 'Informe a senha SMTP'}
                 value={s.password}
                 onChange={e => setS({ ...s, password: e.target.value })}
               />
@@ -177,25 +270,21 @@ export default function SmtpSettings() {
           </div>
 
           <div className="flex justify-end border-t border-slate-100 dark:border-slate-800 pt-4">
-            <Button
-              disabled={saved}
-              onClick={() => {
-                if (s.enabled && (!s.host || !s.port || !s.user || !s.from)) {
-                  toast('Preencha host, porta, usuário e remetente para salvar.', 'error');
-                  return;
-                }
-                update(x => { x.company.smtp = s; });
-                log('SMTP', 'Configurações SMTP personalizadas salvas');
-                toast('Configurações salvas com sucesso!');
-              }}
-            >
+            <Button disabled={saved || saving} loading={saving} onClick={handleSave}>
               <Save className="h-4 w-4" />Salvar Configurações
             </Button>
           </div>
         </Card>
       )}
 
-      {/* Card de Teste de Disparo Real */}
+      {!s.enabled && !saved && (
+        <div className="mb-4 flex justify-end">
+          <Button disabled={saving} loading={saving} onClick={handleSave}>
+            <Save className="h-4 w-4" />Salvar Preferência (Usar SMTP Global)
+          </Button>
+        </div>
+      )}
+
       <Card className="p-5">
         <div className="mb-3 flex items-center gap-3">
           <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-indigo-50 dark:bg-indigo-900/40 text-indigo-600 dark:text-indigo-400">
@@ -221,11 +310,12 @@ export default function SmtpSettings() {
           />
           <Button
             loading={sending}
-            disabled={!/^\S+@\S+\.\S+$/.test(to)}
+            disabled={!selectedClientId || !/^\S+@\S+\.\S+$/.test(to)}
             onClick={async () => {
+              if (!selectedClientId) return;
               setSending(true);
               try {
-                await complianceService.testEmail('default', to, s.enabled ? s : null);
+                await complianceService.testEmail(selectedClientId, to, s.enabled ? s : null);
                 toast(`E-mail de teste enviado com sucesso para ${to}!`, 'success');
                 log('SMTP', `E-mail de teste enviado para ${to}`);
               } catch (err: unknown) {

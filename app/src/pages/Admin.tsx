@@ -23,10 +23,12 @@ export function Admin() {
   const [message, setMessage] = useState('');
   const [error, setError] = useState('');
 
+  const isAdminUser = isRole('ADMIN');
+
   const usersQuery = useQuery({
     queryKey: ['admin-users', selectedClient?.id],
     queryFn: () => adminService.listUsers(selectedClient?.id),
-    enabled: Boolean(selectedClient?.id),
+    enabled: isAdminUser && Boolean(selectedClient?.id),
   });
 
   const aiConfigQuery = useQuery({
@@ -41,6 +43,7 @@ export function Admin() {
       }));
       return config;
     },
+    enabled: isAdminUser,
   });
 
   const createClient = useMutation({
@@ -94,6 +97,27 @@ export function Admin() {
       setMessage('Senha alterada com sucesso.');
     },
     onError: (err: unknown) => setError((err as { response?: { data?: { error?: string } } })?.response?.data?.error ?? 'Falha ao alterar senha.'),
+  });
+
+  const toggleUserActive = useMutation({
+    mutationFn: ({ userId, isActive }: { userId: string; isActive: boolean }) =>
+      adminService.updateUser(userId, { is_active: isActive }),
+    onSuccess: async (_res, vars) => {
+      setError('');
+      setMessage(vars.isActive ? 'Usuário reativado com sucesso.' : 'Usuário desativado e sessões encerradas.');
+      await queryClient.invalidateQueries({ queryKey: ['admin-users', selectedClient?.id] });
+      await reload();
+    },
+    onError: (err: unknown) => setError((err as { response?: { data?: { error?: string } } })?.response?.data?.error ?? 'Falha ao alterar status do usuário.'),
+  });
+
+  const revokeSessions = useMutation({
+    mutationFn: (userId: string) => adminService.revokeUserSessions(userId),
+    onSuccess: (res) => {
+      setError('');
+      setMessage(`Sessões revogadas (${res.revokedSessions} encerrada(s)).`);
+    },
+    onError: (err: unknown) => setError((err as { response?: { data?: { error?: string } } })?.response?.data?.error ?? 'Falha ao revogar sessões.'),
   });
 
   if (!isRole('ADMIN')) return <Navigate to="/" replace />;
@@ -157,9 +181,32 @@ export function Admin() {
             {usersQuery.isLoading ? <p className="mt-2 text-xs text-slate-400">Carregando…</p> : (
               <div className="mt-2 space-y-1">
                 {(usersQuery.data || []).map((accessUser) => (
-                  <div key={accessUser.id} className="flex items-center justify-between rounded-lg border border-slate-200 px-3 py-2 text-xs">
-                    <span className="min-w-0"><span className="block truncate font-semibold text-slate-700">{accessUser.full_name}</span><span className="block truncate text-[10px] text-slate-400">{accessUser.email}</span></span>
-                    <span className="shrink-0 rounded-full bg-slate-100 px-2 py-0.5 text-[10px] font-bold text-slate-600">{accessUser.role}</span>
+                  <div key={accessUser.id} className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 px-3 py-2 text-xs">
+                    <span className="min-w-0">
+                      <span className="block truncate font-semibold text-slate-700">
+                        {accessUser.full_name}
+                        {accessUser.is_active === false && <span className="ml-1.5 rounded bg-rose-100 px-1.5 py-0.5 text-[10px] font-bold text-rose-700">Inativo</span>}
+                      </span>
+                      <span className="block truncate text-[10px] text-slate-400">{accessUser.email}</span>
+                    </span>
+                    <div className="flex items-center gap-1.5">
+                      <span className="shrink-0 rounded-full bg-slate-100 px-2 py-0.5 text-[10px] font-bold text-slate-600">{accessUser.role}</span>
+                      <button
+                        type="button"
+                        onClick={() => revokeSessions.mutate(accessUser.id)}
+                        className="rounded border border-slate-200 px-2 py-0.5 text-[10px] font-semibold text-slate-600 hover:bg-slate-50"
+                        title="Encerrar todas as sessões ativas"
+                      >
+                        Deslogar
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => toggleUserActive.mutate({ userId: accessUser.id, isActive: accessUser.is_active === false })}
+                        className={`rounded border px-2 py-0.5 text-[10px] font-semibold ${accessUser.is_active === false ? 'border-emerald-200 text-emerald-700 hover:bg-emerald-50' : 'border-rose-200 text-rose-700 hover:bg-rose-50'}`}
+                      >
+                        {accessUser.is_active === false ? 'Reativar' : 'Desativar'}
+                      </button>
+                    </div>
                   </div>
                 ))}
                 {(usersQuery.data || []).length === 0 && <p className="text-xs text-slate-400">Nenhum usuário vinculado.</p>}

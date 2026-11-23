@@ -1,17 +1,70 @@
+const path = require('path');
+const { createReadStream } = require('fs');
+const pool = require('../config/database');
 const complianceService = require('../services/complianceService');
 const storageService = require('../services/storageService');
 const emailService = require('../services/emailService');
+const smtpConfigService = require('../services/smtpConfigService');
+const auditService = require('../services/auditService');
+const { assertSafeExternalHost } = require('../services/urlSafetyService');
+const { generateToken, hashToken } = require('../middlewares/auth');
+const { normalizeRole } = require('../middlewares/clientAccess');
 const env = require('../config/env');
-const { sendSuccess, sendError } = require('../middlewares/validate');
+const { sanitizeString, sendSuccess, sendError } = require('../middlewares/validate');
 const inviteService = require('../services/inviteService');
-const { createReadStream } = require('fs');
 
 function s3Commands() { return require('@aws-sdk/client-s3'); }
+
+const MAX_UPLOAD_BYTES = 50 * 1024 * 1024;
+
+const ALLOWED_UPLOAD_TYPES = {
+  '.pdf': 'application/pdf',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+  '.txt': 'text/plain; charset=utf-8',
+  '.csv': 'text/csv; charset=utf-8',
+  '.doc': 'application/msword',
+  '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  '.xls': 'application/vnd.ms-excel',
+  '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  '.ppt': 'application/vnd.ms-powerpoint',
+  '.pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  '.zip': 'application/zip',
+};
+
+const SAFE_INLINE_CONTENT_TYPES = new Set([
+  'application/pdf',
+  'image/png',
+  'image/jpeg',
+  'image/webp',
+  'image/gif',
+  'text/plain',
+]);
+
+const DANGEROUS_MIME_PATTERN = /(html|svg|javascript|ecmascript|vbscript|x-sh|x-httpd-php|x-executable|application\/xml|text\/xml)/i;
 
 function sanitizarNome(str) {
   if (!str) return 'geral';
   return str.toString().normalize('NFD').replace(/[\u0300-\u036f]/g, '')
     .replace(/[^a-zA-Z0-9._-]/g, '_').replace(/_+/g, '_').replace(/^_+|_+$/g, '').trim() || 'geral';
+}
+
+function validateUploadFile(filename, providedMimeType) {
+  const ext = path.extname(String(filename || '')).toLowerCase();
+  const canonicalMime = ALLOWED_UPLOAD_TYPES[ext];
+  if (!canonicalMime) {
+    return {
+      valid: false,
+      error: 'Tipo de arquivo não permitido. Formatos aceitos: PDF, imagens (PNG/JPG/WEBP/GIF), Office (DOC/DOCX/XLS/XLSX/PPT/PPTX), CSV, TXT e ZIP.',
+    };
+  }
+  if (providedMimeType && DANGEROUS_MIME_PATTERN.test(String(providedMimeType))) {
+    return { valid: false, error: 'Tipo MIME não permitido por política de segurança.' };
+  }
+  return { valid: true, contentType: canonicalMime };
 }
 
 function gerarChaveCompliance({ clientId, folder, nomeArquivo }) {
@@ -28,59 +81,111 @@ function complianceProxyUrl(clientId, key) {
 }
 
 function complianceObjectUrl(clientId, key) {
-  // Arquivos do Compliance são sempre servidos pelo proxy autenticado da API,
-  // mesmo quando o bucket possui URL pública configurada.
   return complianceProxyUrl(clientId, key);
 }
 
 async function getState(req, res) {
   try {
     const { clientId } = req.params;
-    if (!clientId) {
-      return sendError(res, 'clientId é obrigatório.', 400);
-    }
-    const result = await complianceService.getComplianceState(clientId);
+    if (!clientId) return sendError(res, 'clientId é obrigatório.', 400);
+    const result = await complianceService.getComplianceState(clientId, req.user);
     return sendSuccess(res, result);
   } catch (err) {
     console.error('[ComplianceController:getState]', err);
-    return sendError(res, 'Erro ao carregar estado de compliance.', 500, err.message);
+    return sendError(res, 'Erro ao carregar estado de compliance.', 500);
   }
 }
 
 async function saveState(req, res) {
   try {
     const { clientId } = req.params;
-    const { data } = req.body;
-    if (!clientId) {
-      return sendError(res, 'clientId é obrigatório.', 400);
+    const { data, expectedVersion } = req.body || {};
+    if (!clientId) return sendError(res, 'clientId é obrigatório.', 400);
+    if (!data || typeof data !== 'object') return sendError(res, 'O corpo data é obrigatório.', 400);
+
+    const result = await complianceService.saveComplianceState(clientId, data, {
+      user: req.user,
+      expectedVersion: expectedVersion !== undefined ? expectedVersion : null,
+    });
+
+    if (Array.isArray(result.changedKeys) && result.changedKeys.length > 0) {
+      await auditService.recordAudit({
+        req,
+        clientId,
+        module: 'sgi',
+        action: 'state_saved',
+        resourceType: 'compliance_state',
+        resourceId: clientId,
+        metadata: { version: result.version, changedSections: result.changedKeys },
+      });
     }
-    if (!data) {
-      return sendError(res, 'O corpo data é obrigatório.', 400);
-    }
-    const result = await complianceService.saveComplianceState(clientId, data);
-    // Compatibilidade com clientes em cache antigo: convites no estado disparam o e-mail.
-    inviteService.processPendingInvites(clientId, data, req.user?.full_name).catch(() => {});
-    return sendSuccess(res, result);
+
+    return sendSuccess(res, {
+      data: result.data,
+      version: result.version,
+      updatedAt: result.updatedAt,
+    });
   } catch (err) {
+    if (err.status) {
+      if (err.status === 403 || err.status === 409) {
+        await auditService.recordAudit({
+          req,
+          clientId: req.params.clientId,
+          module: 'sgi',
+          action: err.code === 'STATE_CONFLICT' ? 'state_conflict' : 'state_write_denied',
+          resourceType: 'compliance_state',
+          resourceId: req.params.clientId,
+          status: 'denied',
+          metadata: { code: err.code, details: err.details || null },
+        });
+      }
+      return sendError(res, err.message, err.status, err.details || null, err.code || 'ERROR');
+    }
     console.error('[ComplianceController:saveState]', err);
-    return sendError(res, 'Erro ao salvar estado de compliance.', 500, err.message);
+    return sendError(res, 'Erro ao salvar estado de compliance.', 500);
   }
 }
 
 async function resetState(req, res) {
   try {
     const { clientId } = req.params;
-    if (!clientId) {
-      return sendError(res, 'clientId é obrigatório.', 400);
-    }
-    const result = await complianceService.resetComplianceState(clientId);
+    if (!clientId) return sendError(res, 'clientId é obrigatório.', 400);
+    const result = await complianceService.resetComplianceState(clientId, req.user);
+    await auditService.recordAudit({
+      req,
+      clientId,
+      module: 'sgi',
+      action: 'state_reset',
+      resourceType: 'compliance_state',
+      resourceId: clientId,
+      metadata: { version: result.version },
+    });
     return sendSuccess(res, result);
   } catch (err) {
     console.error('[ComplianceController:resetState]', err);
-    return sendError(res, 'Erro ao restaurar estado de compliance.', 500, err.message);
+    return sendError(res, 'Erro ao restaurar estado de compliance.', 500);
   }
 }
 
+async function listAuditLogs(req, res) {
+  try {
+    const { clientId } = req.params;
+    const data = await auditService.listAuditLogs({
+      clientId,
+      module: sanitizeString(req.query.module),
+      userEmail: sanitizeString(req.query.user_email),
+      from: sanitizeString(req.query.from),
+      to: sanitizeString(req.query.to),
+      search: sanitizeString(req.query.q),
+      page: req.query.page,
+      pageSize: req.query.page_size,
+    });
+    return sendSuccess(res, data);
+  } catch (err) {
+    console.error('[ComplianceController:listAuditLogs]', err);
+    return sendError(res, 'Erro ao carregar trilha de auditoria.', 500);
+  }
+}
 
 async function sendInvite(req, res) {
   try {
@@ -91,15 +196,229 @@ async function sendInvite(req, res) {
       fullName: req.body?.full_name,
       roleLabel: req.body?.role,
       inviterName: req.user?.full_name,
+      inviterRole: req.user?.role,
     });
     if (result.status === 'exists') {
       return sendError(res, 'Já existe um usuário com este e-mail.', 409);
     }
+    await auditService.recordAudit({
+      req,
+      clientId,
+      module: 'usuarios',
+      action: 'user_invited',
+      resourceType: 'user',
+      resourceId: result.user?.id || null,
+      metadata: { email: result.user?.email, role: result.user?.role },
+    });
     return sendSuccess(res, { sent: true, user: result.user });
   } catch (err) {
     if (err.status) return sendError(res, err.message, err.status);
     console.error('[ComplianceController:sendInvite]', err);
-    return sendError(res, 'Erro ao enviar convite.', 500, err.message);
+    return sendError(res, 'Erro ao enviar convite.', 500);
+  }
+}
+
+async function updateClientUser(req, res) {
+  const { clientId, userId } = req.params;
+  const actorRole = normalizeRole(req.user?.role);
+
+  const fullName = req.body?.full_name !== undefined ? sanitizeString(req.body.full_name) : undefined;
+  const roleLabel = req.body?.role !== undefined ? String(req.body.role) : undefined;
+  const mappedRole = roleLabel !== undefined ? inviteService.mapRole(roleLabel) : undefined;
+  const isActive = typeof req.body?.is_active === 'boolean' ? req.body.is_active : undefined;
+  const deptIds = Array.isArray(req.body?.deptIds) ? req.body.deptIds.map(String) : undefined;
+
+  if (fullName !== undefined && !fullName) {
+    return sendError(res, 'Informe o nome do usuário.', 400);
+  }
+
+  const dbClient = await pool.connect();
+  try {
+    await dbClient.query('BEGIN');
+    const targetRes = await dbClient.query(
+      `SELECT u.id, u.full_name, u.email, u.role, u.is_active
+       FROM users u
+       JOIN user_clients uc ON uc.user_id = u.id
+       WHERE u.id = $1 AND uc.client_id = $2
+       FOR UPDATE OF u`,
+      [userId, clientId]
+    );
+    if (!targetRes.rows.length) {
+      await dbClient.query('ROLLBACK');
+      return sendError(res, 'Usuário não encontrado neste cliente.', 404);
+    }
+
+    const target = targetRes.rows[0];
+    const nextRole = mappedRole ?? target.role;
+    const nextActive = isActive ?? target.is_active;
+
+    // GESTOR não pode editar um ADMIN nem promover ninguém a ADMIN
+    if (actorRole !== 'ADMIN') {
+      if (target.role === 'ADMIN') {
+        await dbClient.query('ROLLBACK');
+        return sendError(res, 'Apenas administradores podem alterar outro administrador.', 403, null, 'ROLE_FORBIDDEN');
+      }
+      if (nextRole === 'ADMIN') {
+        await dbClient.query('ROLLBACK');
+        return sendError(res, 'Apenas administradores podem atribuir o papel Administrador.', 403, null, 'ROLE_FORBIDDEN');
+      }
+    }
+
+    // Impede desativar/rebaixar o último administrador ativo da plataforma
+    if (target.role === 'ADMIN' && target.is_active && (nextRole !== 'ADMIN' || !nextActive)) {
+      const adminsRes = await dbClient.query(
+        "SELECT COUNT(*)::int AS total FROM users WHERE role = 'ADMIN' AND is_active = true AND id <> $1",
+        [userId]
+      );
+      if ((adminsRes.rows[0]?.total || 0) < 1) {
+        await dbClient.query('ROLLBACK');
+        return sendError(res, 'A plataforma precisa manter pelo menos um administrador ativo.', 400);
+      }
+    }
+
+    const updated = await dbClient.query(
+      `UPDATE users
+       SET full_name = $1,
+           role = $2,
+           is_active = $3,
+           updated_at = NOW()
+       WHERE id = $4
+       RETURNING id, full_name, email, role, is_active`,
+      [fullName ?? target.full_name, nextRole, nextActive, userId]
+    );
+
+    let revokedSessions = 0;
+    if (!nextActive || nextRole !== target.role) {
+      const del = await dbClient.query('DELETE FROM sessions WHERE user_id = $1', [userId]);
+      revokedSessions = del.rowCount || 0;
+    }
+
+    // Sincroniza deptIds no JSONB do cliente se fornecido
+    if (deptIds !== undefined) {
+      const stateRes = await dbClient.query(
+        'SELECT data FROM compliance_client_state WHERE client_id = $1 FOR UPDATE',
+        [clientId]
+      );
+      if (stateRes.rows.length && Array.isArray(stateRes.rows[0].data?.users)) {
+        const stateData = stateRes.rows[0].data;
+        const member = stateData.users.find((u) => String(u.id) === String(userId));
+        if (member) {
+          member.deptIds = deptIds;
+          member.name = updated.rows[0].full_name;
+          member.status = updated.rows[0].is_active ? 'ativo' : 'inativo';
+          await dbClient.query(
+            'UPDATE compliance_client_state SET data = $2, version = version + 1, updated_by = $3, updated_at = NOW() WHERE client_id = $1',
+            [clientId, JSON.stringify(stateData), req.user.id]
+          );
+        }
+      }
+    }
+
+    await dbClient.query('COMMIT');
+
+    await auditService.recordAudit({
+      req,
+      clientId,
+      module: 'usuarios',
+      action: !nextActive && target.is_active ? 'user_deactivated' : (nextActive && !target.is_active ? 'user_reactivated' : 'user_updated'),
+      resourceType: 'user',
+      resourceId: userId,
+      metadata: {
+        email: target.email,
+        previousRole: target.role,
+        newRole: nextRole,
+        previousActive: target.is_active,
+        newActive: nextActive,
+        revokedSessions,
+      },
+    });
+
+    return sendSuccess(res, { user: updated.rows[0], revokedSessions });
+  } catch (err) {
+    await dbClient.query('ROLLBACK').catch(() => {});
+    console.error('[ComplianceController:updateClientUser]', err);
+    return sendError(res, 'Erro ao atualizar usuário.', 500);
+  } finally {
+    dbClient.release();
+  }
+}
+
+async function resendUserAccess(req, res) {
+  const { clientId, userId } = req.params;
+  try {
+    const targetRes = await pool.query(
+      `SELECT u.id, u.full_name, u.email, u.role, u.is_active, c.nome AS company_name
+       FROM users u
+       JOIN user_clients uc ON uc.user_id = u.id
+       JOIN clients c ON c.id = uc.client_id
+       WHERE u.id = $1 AND uc.client_id = $2
+       LIMIT 1`,
+      [userId, clientId]
+    );
+    if (!targetRes.rows.length) return sendError(res, 'Usuário não encontrado neste cliente.', 404);
+    const target = targetRes.rows[0];
+    if (!target.is_active) return sendError(res, 'Reative o usuário antes de reenviar as instruções de acesso.', 400);
+
+    const token = generateToken();
+    await pool.query(
+      `INSERT INTO password_reset_tokens (user_id, token_hash, expires_at)
+       VALUES ($1, $2, NOW() + interval '7 days')`,
+      [target.id, hashToken(token)]
+    );
+
+    const inviteUrl = `${env.appUrl}/reset-password?token=${encodeURIComponent(token)}`;
+    await emailService.sendInviteEmail(target.email, inviteUrl, {
+      companyName: target.company_name,
+      role: target.role,
+      inviterName: req.user?.full_name || 'Administrador',
+    });
+
+    await auditService.recordAudit({
+      req,
+      clientId,
+      module: 'usuarios',
+      action: 'user_access_resent',
+      resourceType: 'user',
+      resourceId: target.id,
+      metadata: { email: target.email },
+    });
+
+    return sendSuccess(res, { sent: true, email: target.email });
+  } catch (err) {
+    console.error('[ComplianceController:resendUserAccess]', err);
+    return sendError(res, 'Falha ao enviar instruções de acesso por e-mail.', 502);
+  }
+}
+
+async function getSmtpConfig(req, res) {
+  try {
+    const { clientId } = req.params;
+    const smtp = await smtpConfigService.getClientSmtpPublic(clientId);
+    return sendSuccess(res, smtp);
+  } catch (err) {
+    console.error('[ComplianceController:getSmtpConfig]', err);
+    return sendError(res, 'Erro ao carregar configuração SMTP.', 500);
+  }
+}
+
+async function saveSmtpConfig(req, res) {
+  try {
+    const { clientId } = req.params;
+    const saved = await smtpConfigService.saveClientSmtp(clientId, req.body || {});
+    await auditService.recordAudit({
+      req,
+      clientId,
+      module: 'smtp',
+      action: 'smtp_config_updated',
+      resourceType: 'client_smtp',
+      resourceId: clientId,
+      metadata: { enabled: saved.enabled, host: saved.host, port: saved.port },
+    });
+    return sendSuccess(res, saved, 'Configuração SMTP salva com segurança.');
+  } catch (err) {
+    if (err.status) return sendError(res, err.message, err.status);
+    console.error('[ComplianceController:saveSmtpConfig]', err);
+    return sendError(res, 'Erro ao salvar configuração SMTP.', 500);
   }
 }
 
@@ -111,19 +430,19 @@ async function uploadFile(req, res) {
     let fileBuffer;
     let fileSize;
     let filename;
-    let mimeType = 'application/octet-stream';
+    let providedMimeType = 'application/octet-stream';
 
     if (req.file) {
       fileSize = req.file.size;
       filename = req.file.originalname;
-      mimeType = req.file.mimetype || mimeType;
+      providedMimeType = req.file.mimetype || providedMimeType;
     } else if (req.body.base64) {
-      const match = req.body.base64.match(/^data:([^;]+);base64,(.*)$/);
+      const match = String(req.body.base64).match(/^data:([^;]+);base64,(.*)$/);
       if (match) {
-        mimeType = match[1];
+        providedMimeType = match[1];
         fileBuffer = Buffer.from(match[2], 'base64');
       } else {
-        fileBuffer = Buffer.from(req.body.base64, 'base64');
+        fileBuffer = Buffer.from(String(req.body.base64), 'base64');
       }
       filename = req.body.filename || `anexo_${Date.now()}.bin`;
       fileSize = fileBuffer.length;
@@ -131,14 +450,19 @@ async function uploadFile(req, res) {
       return sendError(res, 'Nenhum arquivo enviado. Envie multipart com "file" ou JSON com "base64".', 400);
     }
 
-    if (!fileSize) {
-      return sendError(res, 'O arquivo enviado está vazio.', 400);
+    if (!fileSize) return sendError(res, 'O arquivo enviado está vazio.', 400);
+    if (fileSize > MAX_UPLOAD_BYTES) return sendError(res, 'O arquivo deve ter até 50 MB.', 400);
+
+    const validation = validateUploadFile(filename, providedMimeType);
+    if (!validation.valid) {
+      return sendError(res, validation.error, 415, null, 'UNSUPPORTED_MEDIA_TYPE');
     }
+    const mimeType = validation.contentType;
 
     const key = gerarChaveCompliance({ clientId, folder, nomeArquivo: filename });
     const metadata = {
       'original-filename': encodeURIComponent(filename),
-      'uploaded-by': 'logan-compliance',
+      'uploaded-by': encodeURIComponent(String(req.user?.id || 'logan-compliance')),
       'client-id': encodeURIComponent(clientId),
       'compliance-folder': encodeURIComponent(folder),
     };
@@ -165,6 +489,16 @@ async function uploadFile(req, res) {
       }));
     }
 
+    await auditService.recordAudit({
+      req,
+      clientId,
+      module: 'arquivos',
+      action: 'file_uploaded',
+      resourceType: 'storage_object',
+      resourceId: key,
+      metadata: { filename, size: fileSize, contentType: mimeType, folder },
+    });
+
     const url = complianceObjectUrl(clientId, key);
     const proxyUrl = complianceProxyUrl(clientId, key);
 
@@ -181,7 +515,7 @@ async function uploadFile(req, res) {
     });
   } catch (err) {
     console.error('[ComplianceController:uploadFile]', err);
-    return sendError(res, 'Falha ao salvar arquivo no armazenamento.', 500, err.message);
+    return sendError(res, 'Falha ao salvar arquivo no armazenamento.', 500);
   }
 }
 
@@ -189,13 +523,11 @@ async function getFile(req, res) {
   try {
     const { clientId } = req.params;
     const key = req.params.key;
-    if (!key) {
-      return sendError(res, 'Chave do arquivo não fornecida.', 400);
-    }
+    if (!key) return sendError(res, 'Chave do arquivo não fornecida.', 400);
 
     const cliClean = sanitizarNome(clientId);
     const expectedPrefix = `compliance/${cliClean}/`;
-    if (!key.startsWith(expectedPrefix)) {
+    if (!key.startsWith(expectedPrefix) || key.includes('..') || key.includes('\\')) {
       return sendError(res, 'Acesso não autorizado a este arquivo.', 403);
     }
 
@@ -211,19 +543,31 @@ async function getFile(req, res) {
       result = await r2Client.send(new GetObjectCommand({ Bucket: env.r2.bucketName, Key: key }));
     }
 
-    if (result.ContentType) res.setHeader('Content-Type', result.ContentType);
+    const rawType = String(result.ContentType || 'application/octet-stream');
+    const baseType = rawType.split(';')[0].trim().toLowerCase();
+    const ext = path.extname(key).toLowerCase();
+    const isDangerous = DANGEROUS_MIME_PATTERN.test(rawType) || ['.html', '.htm', '.svg', '.xhtml', '.xml', '.js', '.mjs'].includes(ext);
+    const isSafeInline = !isDangerous && SAFE_INLINE_CONTENT_TYPES.has(baseType);
+
+    const safeFileName = sanitizarNome(path.basename(key));
+    res.setHeader('Content-Type', isDangerous ? 'application/octet-stream' : rawType);
     if (result.ContentLength != null) res.setHeader('Content-Length', result.ContentLength);
     if (result.LastModified) res.setHeader('Last-Modified', new Date(result.LastModified).toUTCString());
     res.setHeader('Cache-Control', 'private, max-age=3600');
     res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('Content-Disposition', 'inline');
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
+    res.setHeader(
+      'Content-Disposition',
+      isSafeInline ? `inline; filename="${safeFileName}"` : `attachment; filename="${safeFileName}"`
+    );
     result.Body.pipe(res);
   } catch (err) {
     if (err.code === 'ENOENT' || err.name === 'NoSuchKey' || err.$metadata?.httpStatusCode === 404) {
       return sendError(res, 'Arquivo não encontrado no armazenamento.', 404);
     }
     console.error('[ComplianceController:getFile]', err);
-    return sendError(res, 'Erro ao recuperar arquivo do armazenamento.', 500, err.message);
+    return sendError(res, 'Erro ao recuperar arquivo do armazenamento.', 500);
   }
 }
 
@@ -231,21 +575,27 @@ async function deleteFile(req, res) {
   try {
     const { clientId } = req.params;
     const key = req.params.key;
-    if (!key) {
-      return sendError(res, 'Chave do arquivo não fornecida.', 400);
-    }
+    if (!key) return sendError(res, 'Chave do arquivo não fornecida.', 400);
 
     const cliClean = sanitizarNome(clientId);
     const expectedPrefix = `compliance/${cliClean}/`;
-    if (!key.startsWith(expectedPrefix)) {
+    if (!key.startsWith(expectedPrefix) || key.includes('..') || key.includes('\\')) {
       return sendError(res, 'Acesso não autorizado a este arquivo.', 403);
     }
 
     await storageService.deleteObject(key);
+    await auditService.recordAudit({
+      req,
+      clientId,
+      module: 'arquivos',
+      action: 'file_deleted',
+      resourceType: 'storage_object',
+      resourceId: key,
+    });
     return sendSuccess(res, { deleted: true, key });
   } catch (err) {
     console.error('[ComplianceController:deleteFile]', err);
-    return sendError(res, 'Falha ao remover arquivo do armazenamento.', 500, err.message);
+    return sendError(res, 'Falha ao remover arquivo do armazenamento.', 500);
   }
 }
 
@@ -290,15 +640,32 @@ async function listFiles(req, res) {
     return sendSuccess(res, files);
   } catch (err) {
     console.error('[ComplianceController:listFiles]', err);
-    return sendError(res, 'Falha ao listar arquivos.', 500, err.message);
+    return sendError(res, 'Falha ao listar arquivos.', 500);
   }
 }
 
 async function testEmail(req, res) {
   try {
-    const { to, customSmtp } = req.body;
-    if (!to || typeof to !== 'string' || !to.includes('@')) {
+    const { clientId } = req.params;
+    const { to, customSmtp } = req.body || {};
+    if (!to || typeof to !== 'string' || !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(to.trim())) {
       return sendError(res, 'E-mail de destino inválido.', 400);
+    }
+
+    let effectiveSmtp = null;
+    if (customSmtp && customSmtp.enabled) {
+      await assertSafeExternalHost(customSmtp.host, 'Host SMTP');
+      const stored = await smtpConfigService.getClientSmtpSecret(clientId);
+      effectiveSmtp = {
+        ...customSmtp,
+        password: customSmtp.password || stored?.password || '',
+      };
+    } else if (customSmtp === undefined) {
+      const stored = await smtpConfigService.getClientSmtpSecret(clientId);
+      if (stored?.enabled && stored.host) {
+        await assertSafeExternalHost(stored.host, 'Host SMTP');
+        effectiveSmtp = stored;
+      }
     }
 
     const result = await emailService.sendGenericEmail({
@@ -312,28 +679,44 @@ async function testEmail(req, res) {
           </p>
           <div style="background: #f8fafc; border-left: 4px solid #4338ca; padding: 12px; margin: 16px 0; font-size: 13px; color: #475569;">
             <strong>Data do envio:</strong> ${new Date().toLocaleString('pt-BR', { timeZone: 'America/Sao_Paulo' })}<br/>
-            <strong>Ambiente:</strong> Produção (Logan Gestor & Compliance)
+            <strong>Ambiente:</strong> Produção (Logan Compliance)
           </div>
           <p style="color: #64748b; font-size: 12px; margin-top: 24px;">
-            Mensagem automática gerada pela plataforma Logan Gestor.
+            Mensagem automática gerada pela plataforma Logan Compliance.
           </p>
         </div>
       `,
       text: 'Este é um e-mail de teste confirmando que o envio de e-mails do módulo Compliance está operacional com sucesso!',
-      customSmtp,
+      customSmtp: effectiveSmtp,
+    });
+
+    await auditService.recordAudit({
+      req,
+      clientId,
+      module: 'smtp',
+      action: 'smtp_test_sent',
+      resourceType: 'client_smtp',
+      resourceId: clientId,
+      metadata: { to: to.trim(), custom: Boolean(effectiveSmtp) },
     });
 
     return sendSuccess(res, result);
   } catch (err) {
+    if (err.status) return sendError(res, err.message, err.status);
     console.error('[ComplianceController:testEmail]', err);
-    return sendError(res, err.message || 'Falha ao enviar e-mail de teste.', 500);
+    return sendError(res, 'Falha ao enviar e-mail de teste. Verifique as configurações SMTP.', 502);
   }
 }
 
 module.exports = {
   getState,
   saveState,
+  listAuditLogs,
   sendInvite,
+  updateClientUser,
+  resendUserAccess,
+  getSmtpConfig,
+  saveSmtpConfig,
   resetState,
   uploadFile,
   getFile,

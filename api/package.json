@@ -6,8 +6,10 @@
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
+    "test": "node --test tests/*.test.js",
     "migrate": "node -e \"require('./src/db/initDb').initDb().then(()=>process.exit(0)).catch(e=>{console.error(e);process.exit(1)})\"",
-    "migrate:from-gestor": "node scripts/migrate-from-gestor.js"
+    "migrate:from-gestor": "node scripts/migrate-from-gestor.js",
+    "backup:r2": "node scripts/backup-db-to-r2.js --stdin"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.758.0",

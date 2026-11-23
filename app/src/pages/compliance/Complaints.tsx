@@ -1,7 +1,7 @@
 import { useState } from 'react';
-import { MessageSquareWarning, Plus, List, Settings, Info, AlertTriangle, Filter, Clock, CheckCircle2, XCircle, Copy, ChevronRight } from 'lucide-react';
+import { MessageSquareWarning, Plus, List, Settings, Info, AlertTriangle, Filter, Clock, CheckCircle2, XCircle, ChevronRight } from 'lucide-react';
 import { useStore, useData, activeUsers, userById, uid, todayISO, fmtDate, addDays } from '@/store/complianceStore';
-import { Badge, Button, Card, cx, Field, Modal, Toggle } from '@/components/compliance/ui';
+import { Badge, Button, Card, cx, Field, Modal } from '@/components/compliance/ui';
 import type { Complaint } from '@/types/compliance';
 
 const sevColor = (s: Complaint['severity']) => (s === 'Crítica' ? 'red' : s === 'Alta' ? 'orange' : s === 'Média' ? 'amber' : 'gray') as 'red' | 'orange' | 'amber' | 'gray';
@@ -59,8 +59,13 @@ export default function Complaints() {
         <Card className="max-w-2xl space-y-5 p-6">
           <Field label="Dono do Processo" hint="Recebe as reclamações no painel pessoal e é responsável pela resposta formal."><select className="input" value={cfg.ownerId ?? ''} onChange={e => setCfg({ ...cfg, ownerId: e.target.value || null })}><option value="">— Nenhum designado —</option>{activeUsers(d).map(u => <option key={u.id} value={u.id}>{u.name}</option>)}</select></Field>
           <Field label="SLA de resposta (dias corridos)"><input type="number" min={1} className="input w-28" value={cfg.slaDays} onChange={e => setCfg({ ...cfg, slaDays: Math.max(1, Number(e.target.value)) })} /></Field>
-          <div className="flex items-center justify-between rounded-lg border border-slate-200 p-4"><div><div className="text-sm font-medium">Formulário público</div><div className="text-xs text-slate-500">Permite que clientes registrem reclamações por um link público.</div></div><Toggle on={cfg.publicForm} onChange={v => setCfg({ ...cfg, publicForm: v })} /></div>
-          {cfg.publicForm && <div className="flex items-center gap-2 rounded-lg bg-slate-50 px-3 py-2 text-xs"><span className="flex-1 truncate font-mono">{location.origin}/reclamacao/{d.company.cnpj || 'empresa'}</span><button onClick={() => { navigator.clipboard?.writeText(`${location.origin}/reclamacao/${d.company.cnpj || 'empresa'}`); toast('Link copiado'); }} className="text-blue-600"><Copy className="h-3.5 w-3.5" /></button></div>}
+          <div className="flex items-center justify-between rounded-lg border border-slate-200 bg-slate-50 p-4">
+            <div>
+              <div className="text-sm font-medium">Formulário público externo</div>
+              <div className="text-xs text-slate-500">Em desenvolvimento — atualmente as reclamações devem ser registradas internamente por usuários autenticados.</div>
+            </div>
+            <Badge color="amber">Em breve</Badge>
+          </div>
           <Button onClick={() => { update(x => { x.complaintConfig = cfg; }); log('Reclamações', 'Configuração atualizada'); toast('Configuração salva'); }}>Salvar configuração</Button>
         </Card>
       )}

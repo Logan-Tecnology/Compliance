@@ -32,6 +32,14 @@ function hashToken(token) {
   return crypto.createHash('sha256').update(String(token)).digest('hex');
 }
 
+function timingSafeStringEqual(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string') return false;
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
 function setSessionCookie(res, token, rememberMe = false) {
   const maxAge = rememberMe ? 30 * 24 * 60 * 60 * 1000 : 24 * 60 * 60 * 1000;
   res.cookie(env.cookie.name, token, {
@@ -54,13 +62,33 @@ function clearSessionCookie(res) {
   });
 }
 
-function rateLimiter({ maxAttempts = 10, windowMs = 15 * 60 * 1000 } = {}) {
+function rateLimiter({ maxAttempts = 10, windowMs = 15 * 60 * 1000, maxBuckets = 10000, keyGenerator = null } = {}) {
   const buckets = new Map();
+
+  const prune = (now) => {
+    for (const [k, b] of buckets.entries()) {
+      if (b.expiresAt <= now) buckets.delete(k);
+    }
+  };
+
+  const timer = setInterval(() => prune(Date.now()), Math.min(windowMs, 5 * 60 * 1000));
+  if (typeof timer.unref === 'function') timer.unref();
+
   return (req, res, next) => {
-    const key = req.ip || req.socket?.remoteAddress || 'anon';
     const now = Date.now();
+    const key = keyGenerator
+      ? String(keyGenerator(req))
+      : (req.ip || req.socket?.remoteAddress || 'anon');
+
     const bucket = buckets.get(key);
     if (!bucket || bucket.expiresAt <= now) {
+      if (buckets.size >= maxBuckets) {
+        prune(now);
+        if (buckets.size >= maxBuckets) {
+          const oldestKey = buckets.keys().next().value;
+          if (oldestKey !== undefined) buckets.delete(oldestKey);
+        }
+      }
       buckets.set(key, { count: 1, expiresAt: now + windowMs });
       return next();
     }
@@ -116,7 +144,7 @@ function createAuthMiddleware(pool) {
 function verifyCsrf(req, res, next) {
   if (['GET', 'HEAD', 'OPTIONS'].includes(req.method)) return next();
   const provided = req.get('x-csrf-token');
-  if (!req.session?.csrfToken || provided !== req.session.csrfToken) {
+  if (!req.session?.csrfToken || !timingSafeStringEqual(provided, req.session.csrfToken)) {
     return res.status(403).json({ error: 'Token CSRF inválido.', code: 'CSRF_INVALID' });
   }
   return next();
@@ -128,6 +156,7 @@ module.exports = {
   validatePasswordStrength,
   generateToken,
   hashToken,
+  timingSafeStringEqual,
   setSessionCookie,
   clearSessionCookie,
   rateLimiter,

@@ -211,7 +211,7 @@ export function SearchTrigger() {
 // ---------------- User menu ----------------
 export function UserMenu({ collapsed, extra, placement = 'bottom' }: { collapsed?: boolean; extra?: React.ReactNode; placement?: 'top' | 'bottom' }) {
   const { me, setState, reset, toast } = useStore();
-  const { logout: signOut } = useAuth();
+  const { logout: signOut, isRole } = useAuth();
   const nav = useNavigate();
   const [open, setOpen] = useState(false);
   const [account, setAccount] = useState(false);
@@ -251,13 +251,15 @@ export function UserMenu({ collapsed, extra, placement = 'bottom' }: { collapsed
             <div className="font-semibold text-slate-800">{me.name}</div>
             <div className="text-slate-500">{me.email} · {me.role}</div>
           </div>
-          <div className="rounded-lg border border-slate-200 p-4">
-            <div className="mb-1 font-medium text-slate-800">Dados do cliente</div>
-            <p className="mb-3 text-xs text-slate-500">As alterações são sincronizadas com o banco do Compliance. Você pode restaurar o estado inicial do cliente a qualquer momento.</p>
-            {!confirmReset
-              ? <Button variant="outline" size="sm" onClick={() => setConfirmReset(true)}><RotateCcw className="h-3.5 w-3.5" />Restaurar dados do cliente</Button>
-              : <div className="flex items-center gap-2"><span className="text-xs text-red-600">Todas as alterações serão perdidas.</span><Button variant="danger" size="sm" onClick={() => { reset(); setAccount(false); toast('Dados do cliente restaurados'); nav('/login'); }}>Confirmar</Button><Button variant="ghost" size="sm" onClick={() => setConfirmReset(false)}>Cancelar</Button></div>}
-          </div>
+          {isRole('ADMIN') && (
+            <div className="rounded-lg border border-slate-200 p-4">
+              <div className="mb-1 font-medium text-slate-800">Dados do cliente (Apenas Administrador)</div>
+              <p className="mb-3 text-xs text-slate-500">As alterações são sincronizadas com o banco do Compliance. Somente administradores podem restaurar o estado inicial do cliente.</p>
+              {!confirmReset
+                ? <Button variant="outline" size="sm" onClick={() => setConfirmReset(true)}><RotateCcw className="h-3.5 w-3.5" />Restaurar dados do cliente</Button>
+                : <div className="flex items-center gap-2"><span className="text-xs text-red-600">Todas as alterações serão perdidas.</span><Button variant="danger" size="sm" onClick={() => { reset(); setAccount(false); toast('Dados do cliente restaurados'); }}>Confirmar</Button><Button variant="ghost" size="sm" onClick={() => setConfirmReset(false)}>Cancelar</Button></div>}
+            </div>
+          )}
         </div>
       </Modal>
     </div>
@@ -340,8 +342,13 @@ Mantenha respostas concisas (até 3 parágrafos ou lista de tópicos).`;
           </div>
           <div className="scroll-thin flex-1 space-y-3 overflow-y-auto bg-slate-50 p-4">
             {msgs.map((m, i) => (
-              <div key={i} className={cx('max-w-[85%] rounded-xl px-3 py-2 text-sm', m.from === 'me' ? 'ml-auto bg-blue-600 text-white' : 'border border-slate-200 bg-white text-slate-700')}
-                dangerouslySetInnerHTML={{ __html: m.text.replace(/</g, '&lt;').replace(/\*\*(.+?)\*\*/g, '<b>$1</b>') }} />
+              <div key={i} className={cx('max-w-[85%] whitespace-pre-wrap rounded-xl px-3 py-2 text-sm', m.from === 'me' ? 'ml-auto bg-blue-600 text-white' : 'border border-slate-200 bg-white text-slate-700')}>
+                {m.text.split(/(\*\*[^*]+\*\*)/g).map((part, idx) =>
+                  part.startsWith('**') && part.endsWith('**')
+                    ? <strong key={idx}>{part.slice(2, -2)}</strong>
+                    : <React.Fragment key={idx}>{part}</React.Fragment>
+                )}
+              </div>
             ))}
             {typing && <div className="w-16 rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm text-slate-400">...</div>}
             <div ref={endRef} />

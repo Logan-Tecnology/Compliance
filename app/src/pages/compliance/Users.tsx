@@ -1,10 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Download, Upload, UserPlus, Users as UsersIcon, Mail, Clock, Pencil, Copy, X, LogIn, Send, Building2, UserX, UserCheck, Building } from 'lucide-react';
-import { useStore, useData, fmtDate, fmtLong, uid, todayISO, addDays } from '@/store/complianceStore';
+import { useStore, useData, fmtDate, fmtLong, todayISO, addDays } from '@/store/complianceStore';
+import { useAuth } from '@/store/AuthContext';
 import { Badge, Button, Card, Confirm, cx, Field, Modal, PageHeader } from '@/components/compliance/ui';
 import type { Role, User } from '@/types/compliance';
-import { DEMO_PASSWORD } from '@/data/compliance/seed';
 import { useActiveClient } from '@/store/ActiveClientContext';
 import { complianceService } from '@/services/complianceService';
 
@@ -20,8 +20,11 @@ export { downloadCSV };
 export default function Users() {
   const d = useData();
   const { update, log, toast, setState, state, reload } = useStore();
+  const { isRole } = useAuth();
   const nav = useNavigate();
   const { selectedClient } = useActiveClient();
+  const canInvite = isRole('ADMIN', 'GESTOR');
+  const invitableRoles: Role[] = isRole('ADMIN') ? ROLES : ['Gestor', 'Usuário', 'Auditor'];
   const noClient = !selectedClient;
   const fileRef = useRef<HTMLInputElement>(null);
   const [tab, setTab] = useState<'all' | 'users' | 'invites'>('all');
@@ -60,22 +63,40 @@ export default function Users() {
   };
 
   const importCSV = async (f: File) => {
+    if (!selectedClient?.id || !canInvite) {
+      toast('Apenas administradores e gestores podem importar convites.', 'error');
+      return;
+    }
     const text = await f.text();
     const lines = text.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
     const seen = new Set(d.users.map(u => u.email.toLowerCase()));
-    const fresh: User[] = [];
+    const toInvite: { email: string; role: Role }[] = [];
     for (const line of lines) {
       const [emailRaw, roleRaw] = line.split(/[;,]/).map(s => s.replace(/"/g, '').trim());
       const email = emailRaw?.toLowerCase();
       if (!email || !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email) || seen.has(email)) continue;
       seen.add(email);
-      const role = (ROLES.find(r => r.toLowerCase() === (roleRaw ?? '').toLowerCase()) ?? 'Usuário') as Role;
-      fresh.push({ id: uid('u'), name: email.split('@')[0], email, role, deptIds: [], status: 'convite', createdAt: todayISO(), lastActivity: todayISO(), inviteExpires: addDays(todayISO(), 7), password: DEMO_PASSWORD });
+      const parsedRole = (ROLES.find(r => r.toLowerCase() === (roleRaw ?? '').toLowerCase()) ?? 'Usuário') as Role;
+      const role = invitableRoles.includes(parsedRole) ? parsedRole : 'Usuário';
+      toInvite.push({ email, role });
     }
-    if (!fresh.length) { toast('Nenhum e-mail novo encontrado na planilha (formato: email;papel por linha)', 'info'); return; }
-    update(x => { x.users.push(...fresh); });
-    log('Usuário', `Importação via planilha (${fresh.length})`);
-    toast(`${fresh.length} convite(s) criado(s) a partir da planilha`);
+    if (!toInvite.length) { toast('Nenhum e-mail novo encontrado na planilha (formato: email;papel por linha)', 'info'); return; }
+    let sentCount = 0;
+    for (const item of toInvite) {
+      try {
+        await complianceService.sendInvite(selectedClient.id, { email: item.email, full_name: item.email.split('@')[0], role: item.role });
+        sentCount += 1;
+      } catch {
+        // continua com os demais convites
+      }
+    }
+    if (sentCount > 0) {
+      await reload();
+      log('Usuário', `Importação via planilha (${sentCount})`);
+      toast(`${sentCount} de ${toInvite.length} convite(s) enviado(s) por e-mail`);
+    } else {
+      toast('Nenhum convite pôde ser enviado. Verifique os e-mails e o SMTP.', 'error');
+    }
   };
 
   return (
@@ -83,9 +104,9 @@ export default function Users() {
       <PageHeader title="Gestão de Usuários" sub="Convide, gerencie roles e atribua departamentos aos membros da equipe"
         actions={<>
           <Button variant="outline" size="lg" onClick={() => { downloadCSV('acessos-usuarios.csv', [['Nome', 'E-mail', 'Papel', 'Status', 'Departamentos', 'Criado em', 'Última atividade'], ...d.users.map(u => [u.name, u.email, u.role, u.status === 'convite' ? 'Convite pendente' : u.status, u.deptIds.map(id => d.departments.find(x => x.id === id)?.name ?? '').join(', '), fmtDate(u.createdAt), fmtDate(u.lastActivity)])]); toast('Exportação gerada'); }}><Download className="h-4 w-4" />Exportar acessos</Button>
-          <Button variant="outline" size="lg" disabled={noClient} onClick={() => fileRef.current?.click()}><Upload className="h-4 w-4" />Importar via Planilha</Button>
+          <Button variant="outline" size="lg" disabled={noClient || !canInvite} onClick={() => fileRef.current?.click()}><Upload className="h-4 w-4" />Importar via Planilha</Button>
           <input ref={fileRef} type="file" accept=".csv,.txt" className="hidden" onChange={e => { const f = e.target.files?.[0]; if (f) importCSV(f); e.target.value = ''; }} />
-          <Button size="lg" disabled={noClient} onClick={() => setInvite({ email: '', role: 'Usuário', deptIds: [] })}><UserPlus className="h-4 w-4" />Convidar Usuário</Button>
+          <Button size="lg" disabled={noClient || !canInvite} onClick={() => setInvite({ email: '', role: 'Usuário', deptIds: [] })}><UserPlus className="h-4 w-4" />Convidar Usuário</Button>
         </>} />
       {noClient && (
         <Card className="mb-5 flex flex-wrap items-center gap-4 border-amber-200 bg-amber-50 px-5 py-4">
@@ -142,7 +163,17 @@ export default function Users() {
             </div>
             <div className="flex gap-4 text-slate-400">
               <button title="Acessar como este usuário" disabled={u.status !== 'ativo'} onClick={() => setImpersonate(u)} className="hover:text-blue-600 disabled:opacity-30"><LogIn className="h-4 w-4" /></button>
-              <button title="Reenviar acesso por e-mail" onClick={() => { log('Usuário', 'Acesso reenviado'); toast(`Instruções de acesso enviadas para ${u.email}`); }} className="hover:text-blue-600"><Send className="h-4 w-4" /></button>
+              <button title="Reenviar acesso por e-mail" onClick={async () => {
+                if (!selectedClient?.id) return;
+                try {
+                  await complianceService.resendUserAccess(selectedClient.id, u.id);
+                  log('Usuário', `Acesso reenviado para ${u.email}`);
+                  toast(`Link de acesso enviado por e-mail para ${u.email}`);
+                } catch (err: unknown) {
+                  const msg = (err as { response?: { data?: { error?: string } } })?.response?.data?.error || 'Falha ao reenviar acesso por e-mail';
+                  toast(msg, 'error');
+                }
+              }} className="hover:text-blue-600"><Send className="h-4 w-4" /></button>
               <button title="Editar usuário" onClick={() => setEdit(u)} className="hover:text-blue-600"><Pencil className="h-4 w-4" /></button>
               <button title="Departamentos" onClick={() => setDepts(u)} className="hover:text-blue-600"><Building className="h-4 w-4" /></button>
               <button title={u.status === 'ativo' ? 'Desativar usuário' : 'Reativar usuário'} onClick={() => setToggle(u)} className={u.status === 'ativo' ? 'hover:text-red-600' : 'hover:text-green-600'}>{u.status === 'ativo' ? <UserX className="h-4 w-4" /> : <UserCheck className="h-4 w-4" />}</button>
@@ -156,7 +187,7 @@ export default function Users() {
         {invite && <div className="space-y-4">
           <Field label="E-mail" required><input autoFocus type="email" className="input" value={invite.email} onChange={e => setInvite({ ...invite, email: e.target.value })} placeholder="colaborador@empresa.com.br" /></Field>
           <Field label="Papel" hint="Administrador: acesso total · Gestor: documentos, delegações e auditorias · Usuário: portal do colaborador · Auditor: somente auditorias atribuídas">
-            <select className="input" value={invite.role} onChange={e => setInvite({ ...invite, role: e.target.value as Role })}>{ROLES.map(r => <option key={r}>{r}</option>)}</select>
+            <select className="input" value={invite.role} onChange={e => setInvite({ ...invite, role: e.target.value as Role })}>{invitableRoles.map(r => <option key={r}>{r}</option>)}</select>
           </Field>
           <Field label="Departamentos"><DeptPicker value={invite.deptIds} onChange={v => setInvite({ ...invite, deptIds: v })} /></Field>
           <p className="text-xs text-slate-400">O convite expira em 7 dias. {d.company.smtp.enabled ? 'O e-mail será enviado pelo SMTP configurado.' : 'SMTP não configurado — copie o link do convite manualmente.'}</p>
@@ -167,8 +198,21 @@ export default function Users() {
         {depts && <DeptPicker value={d.users.find(x => x.id === depts.id)?.deptIds ?? []} onChange={v => update(x => { x.users.find(y => y.id === depts.id)!.deptIds = v; })} />}
       </Modal>
       <Confirm open={!!toggle} onClose={() => setToggle(null)} danger={toggle?.status === 'ativo'} confirmLabel={toggle?.status === 'ativo' ? 'Desativar' : 'Reativar'}
-        title={toggle?.status === 'ativo' ? 'Desativar usuário?' : 'Reativar usuário?'} message={toggle?.status === 'ativo' ? <>{toggle?.email} perderá o acesso à plataforma. As delegações e registros serão mantidos.</> : <>{toggle?.email} voltará a ter acesso à plataforma.</>}
-        onConfirm={() => { if (!toggle) return; if (toggle.role === 'Administrador' && toggle.status === 'ativo' && d.users.filter(u => u.role === 'Administrador' && u.status === 'ativo').length <= 1) { toast('A empresa precisa de pelo menos um administrador ativo', 'error'); return; } update(x => { const y = x.users.find(z => z.id === toggle.id)!; y.status = y.status === 'ativo' ? 'inativo' : 'ativo'; }); log('Usuário', toggle.status === 'ativo' ? 'Usuário desativado' : 'Usuário reativado'); toast('Usuário atualizado'); }} />
+        title={toggle?.status === 'ativo' ? 'Desativar usuário?' : 'Reativar usuário?'} message={toggle?.status === 'ativo' ? <>{toggle?.email} perderá o acesso à plataforma imediatamente e todas as suas sessões serão encerradas.</> : <>{toggle?.email} voltará a ter acesso à plataforma.</>}
+        onConfirm={async () => {
+          if (!toggle || !selectedClient?.id) return;
+          if (toggle.role === 'Administrador' && toggle.status === 'ativo' && d.users.filter(u => u.role === 'Administrador' && u.status === 'ativo').length <= 1) { toast('A empresa precisa de pelo menos um administrador ativo', 'error'); return; }
+          try {
+            const nextActive = toggle.status !== 'ativo';
+            await complianceService.updateClientUser(selectedClient.id, toggle.id, { is_active: nextActive });
+            await reload();
+            log('Usuário', nextActive ? `Usuário reativado: ${toggle.email}` : `Usuário desativado: ${toggle.email}`);
+            toast(nextActive ? 'Usuário reativado' : 'Usuário desativado e sessões revogadas');
+          } catch (err: unknown) {
+            const msg = (err as { response?: { data?: { error?: string } } })?.response?.data?.error || 'Falha ao atualizar status do usuário';
+            toast(msg, 'error');
+          }
+        }} />
       <Confirm open={!!cancel} onClose={() => setCancel(null)} danger confirmLabel="Cancelar convite" title="Cancelar convite?" message={<>O convite para <b>{cancel?.email}</b> será removido.</>}
         onConfirm={() => { if (!cancel) return; update(x => { x.users = x.users.filter(y => y.id !== cancel.id); }); log('Usuário', 'Convite cancelado'); toast('Convite cancelado'); }} />
       <Confirm open={!!impersonate} onClose={() => setImpersonate(null)} confirmLabel="Acessar" title="Acessar como este usuário?"
@@ -194,23 +238,42 @@ function DeptPicker({ value, onChange }: { value: string[]; onChange: (v: string
 
 function EditUser({ user, onClose }: { user: User | null; onClose: () => void }) {
   const d = useData();
-  const { update, log, toast } = useStore();
+  const { log, toast, reload } = useStore();
+  const { selectedClient } = useActiveClient();
+  const { isRole } = useAuth();
+  const editableRoles: Role[] = isRole('ADMIN') ? ROLES : ['Gestor', 'Usuário', 'Auditor'];
   const [f, setF] = useState<User | null>(null);
+  const [saving, setSaving] = useState(false);
   useEffect(() => { setF(user ? { ...user } : null); }, [user]);
   const close = () => { setF(null); onClose(); };
   return (
     <Modal open={!!user && !!f} onClose={close} title={user?.status === 'convite' ? 'Editar convite' : 'Editar usuário'}
-      footer={<><Button variant="outline" onClick={close}>Cancelar</Button><Button onClick={() => {
-        if (!f) return;
+      footer={<><Button variant="outline" onClick={close}>Cancelar</Button><Button loading={saving} onClick={async () => {
+        if (!f || !selectedClient?.id) return;
         if (!f.name.trim()) { toast('Informe o nome', 'error'); return; }
         if (user?.role === 'Administrador' && f.role !== 'Administrador' && d.users.filter(u => u.role === 'Administrador' && u.status === 'ativo').length <= 1) { toast('A empresa precisa de pelo menos um administrador', 'error'); return; }
-        update(x => { const y = x.users.find(z => z.id === f.id)!; y.name = f.name.trim(); y.role = f.role; y.deptIds = f.deptIds; });
-        log('Usuário', 'Usuário atualizado'); toast('Usuário atualizado'); close();
+        setSaving(true);
+        try {
+          await complianceService.updateClientUser(selectedClient.id, f.id, {
+            full_name: f.name.trim(),
+            role: f.role,
+            deptIds: f.deptIds,
+          });
+          await reload();
+          log('Usuário', `Usuário atualizado: ${f.email}`);
+          toast('Usuário atualizado no banco de dados');
+          close();
+        } catch (err: unknown) {
+          const msg = (err as { response?: { data?: { error?: string } } })?.response?.data?.error || 'Falha ao atualizar usuário';
+          toast(msg, 'error');
+        } finally {
+          setSaving(false);
+        }
       }}>Salvar</Button></>}>
       {f && <div className="space-y-4">
         <Field label="Nome de exibição" required><input className="input" value={f.name} onChange={e => setF({ ...f, name: e.target.value })} /></Field>
         <Field label="E-mail"><input className="input" value={f.email} disabled /></Field>
-        <Field label="Papel"><select className="input" value={f.role} onChange={e => setF({ ...f, role: e.target.value as Role })}>{ROLES.map(r => <option key={r}>{r}</option>)}</select></Field>
+        <Field label="Papel"><select className="input" value={f.role} onChange={e => setF({ ...f, role: e.target.value as Role })}>{editableRoles.map(r => <option key={r}>{r}</option>)}</select></Field>
         <Field label="Departamentos"><DeptPicker value={f.deptIds} onChange={v => setF({ ...f, deptIds: v })} /></Field>
       </div>}
     </Modal>

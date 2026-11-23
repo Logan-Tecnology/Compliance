@@ -1,14 +1,23 @@
 const crypto = require('crypto');
 
-const RAW_KEY = process.env.ENCRYPTION_KEY || '7b7fbe1b777230bd980056c2cc66657f3d0cef953ae8b2a851f4202927d85065';
+const NODE_ENV = process.env.NODE_ENV || 'production';
+const RAW_KEY = (process.env.ENCRYPTION_KEY || '').trim();
+
 let encryptionKeyBuffer;
-try {
-  encryptionKeyBuffer = Buffer.from(RAW_KEY, 'hex');
-  if (encryptionKeyBuffer.length !== 32) {
+if (RAW_KEY) {
+  const hexCandidate = Buffer.from(RAW_KEY, 'hex');
+  if (hexCandidate.length === 32 && /^[0-9a-fA-F]{64}$/.test(RAW_KEY)) {
+    encryptionKeyBuffer = hexCandidate;
+  } else if (RAW_KEY.length >= 32) {
     encryptionKeyBuffer = crypto.createHash('sha256').update(RAW_KEY).digest();
+  } else {
+    throw new Error('ENCRYPTION_KEY inválida: informe uma chave de 32 bytes em hex (64 caracteres) ou >= 32 caracteres.');
   }
-} catch {
-  encryptionKeyBuffer = crypto.createHash('sha256').update('compliance_secret_fallback_key').digest();
+} else if (NODE_ENV === 'production') {
+  throw new Error('ENCRYPTION_KEY é obrigatória em produção. Gere com: openssl rand -hex 32');
+} else {
+  console.warn('[CONFIG] ENCRYPTION_KEY não definida em desenvolvimento; usando chave efêmera em memória.');
+  encryptionKeyBuffer = crypto.randomBytes(32);
 }
 
 function bool(value, fallback = false) {
@@ -19,7 +28,7 @@ function bool(value, fallback = false) {
 module.exports = {
   appName: 'Logan Compliance',
   port: parseInt(process.env.PORT, 10) || 3100,
-  nodeEnv: process.env.NODE_ENV || 'production',
+  nodeEnv: NODE_ENV,
   appUrl: (process.env.APP_URL || 'https://compliance.logan.com.br').replace(/\/$/, ''),
   encryptionKey: encryptionKeyBuffer,
   cookie: {
