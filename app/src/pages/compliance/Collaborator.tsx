@@ -317,6 +317,7 @@ export function TakeTraining() {
                   <div key={q.id} className={cx('rounded-lg border p-3 text-sm', ok ? 'border-green-200 bg-green-50/50' : 'border-red-200 bg-red-50/50')}>
                     <div className="font-medium">{i + 1}. {q.text}</div>
                     <div className="mt-1 text-xs">{ok ? '✓ Correta' : <>✕ Sua resposta: {q.options[answers[q.id]] ?? '—'} · <b>Correta: {correctText}</b></>}</div>
+                    {rev?.explanation && <div className="mt-1 text-xs text-slate-600"><b className="text-blue-700">Explicação:</b> {rev.explanation}</div>}
                   </div>
                 );
               })}

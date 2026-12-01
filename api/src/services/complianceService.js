@@ -103,7 +103,7 @@ function redactStateForRole(rawData, user) {
         ...t,
         questions: Array.isArray(t.questions)
           ? t.questions.map((q) => {
-              const { correct: _hiddenCorrect, ...safeQuestion } = q || {};
+              const { correct: _hiddenCorrect, explanation: _hiddenExplanation, ...safeQuestion } = q || {};
               return safeQuestion;
             })
           : [],
@@ -904,7 +904,7 @@ async function submitTrainingAttempt(clientId, trainingId, answers, user) {
       return {
         questionId: q.id,
         correct: isCorrect,
-        ...(training.showAnswers ? { correctOption: Number(q.correct) } : {}),
+        ...(training.showAnswers ? { correctOption: Number(q.correct), ...(q.explanation ? { explanation: String(q.explanation) } : {}) } : {}),
       };
     });
 

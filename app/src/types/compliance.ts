@@ -66,7 +66,7 @@ export interface Doc {
   attachmentSize?: number | null;
 }
 
-export interface Question { id: string; text: string; difficulty: 'Fácil' | 'Média' | 'Difícil'; options: string[]; correct: number; }
+export interface Question { id: string; text: string; difficulty: 'Fácil' | 'Média' | 'Difícil'; options: string[]; correct: number; explanation?: string; }
 export interface Assignment { userId: string; assignedAt: string; due: string | null; completedAt: string | null; score: number | null; attempts: number; }
 export interface Training {
   id: string; title: string; normId: number | null; description: string; objectives: string; material: string;

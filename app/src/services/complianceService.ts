@@ -67,6 +67,7 @@ export interface TrainingReviewItem {
   questionId: string;
   correct: boolean;
   correctOption?: number;
+  explanation?: string;
 }
 
 export interface TrainingSubmitResponse {

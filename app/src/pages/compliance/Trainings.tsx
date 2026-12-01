@@ -113,7 +113,7 @@ export default function Trainings() {
                       <button onClick={() => { mutT(x => { x.questions = x.questions.filter(y => y.id !== qq.id); }); toast('Questão removida'); }} className="text-red-400 hover:text-red-600"><Trash2 className="h-3.5 w-3.5" /></button>
                       <button onClick={() => setExpandedQ(expandedQ === qq.id ? null : qq.id)} className="text-slate-400"><ChevronRight className={cx('h-4 w-4 transition', expandedQ === qq.id && 'rotate-90')} /></button>
                     </div>
-                    {expandedQ === qq.id && <div className="border-t border-slate-100 bg-slate-50/50 px-12 py-3 text-sm">{qq.options.map((o, oi) => <div key={oi} className={cx('py-0.5', oi === qq.correct ? 'font-semibold text-green-700' : 'text-slate-600')}>{String.fromCharCode(65 + oi)}) {o} {oi === qq.correct && '✓'}</div>)}</div>}
+                    {expandedQ === qq.id && <div className="border-t border-slate-100 bg-slate-50/50 px-12 py-3 text-sm">{qq.options.map((o, oi) => <div key={oi} className={cx('py-0.5', oi === qq.correct ? 'font-semibold text-green-700' : 'text-slate-600')}>{String.fromCharCode(65 + oi)}) {o} {oi === qq.correct && '✓'}</div>)}{qq.explanation && <div className="mt-2 rounded-md border border-blue-100 bg-blue-50/60 px-3 py-2 text-xs text-slate-600"><b className="text-blue-700">Explicação:</b> {qq.explanation}</div>}</div>}
                   </Card>
                 ))}
               </div>
@@ -239,11 +239,12 @@ function QuestionModal({ value, onClose, onSave }: { value: Question | null; onC
   if (!f) return null;
   const valid = f.text.trim() && f.options.filter(o => o.trim()).length >= 2 && f.options[f.correct]?.trim();
   return (
-    <Modal open onClose={onClose} title={f.id ? 'Editar Questão' : 'Nova Questão'} footer={<><Button variant="outline" onClick={onClose}>Cancelar</Button><Button disabled={!valid} onClick={() => { onSave({ ...f, text: f.text.trim(), options: f.options.map(o => o.trim()).filter(Boolean) }); onClose(); }}>Salvar</Button></>}>
+    <Modal open onClose={onClose} title={f.id ? 'Editar Questão' : 'Nova Questão'} footer={<><Button variant="outline" onClick={onClose}>Cancelar</Button><Button disabled={!valid} onClick={() => { onSave({ ...f, text: f.text.trim(), options: f.options.map(o => o.trim()).filter(Boolean), explanation: f.explanation?.trim() || undefined }); onClose(); }}>Salvar</Button></>}>
       <div className="space-y-4">
         <Field label="Enunciado" required><textarea className="input h-20" value={f.text} onChange={e => setF({ ...f, text: e.target.value })} /></Field>
         <Field label="Dificuldade"><select className="input" value={f.difficulty} onChange={e => setF({ ...f, difficulty: e.target.value as Question['difficulty'] })}><option>Fácil</option><option>Média</option><option>Difícil</option></select></Field>
         <div><div className="label">Alternativas (marque a correta)</div><div className="space-y-2">{[0, 1, 2, 3].map(i => <div key={i} className="flex items-center gap-2"><input type="radio" name="correct" className="accent-green-600" checked={f.correct === i} onChange={() => setF({ ...f, correct: i })} /><span className="w-4 text-xs text-slate-400">{String.fromCharCode(65 + i)}</span><input className="input" value={f.options[i] ?? ''} onChange={e => { const o = [...f.options]; o[i] = e.target.value; setF({ ...f, options: o }); }} placeholder={i < 2 ? 'Obrigatória' : 'Opcional'} /></div>)}</div></div>
+        <Field label="Explicação — opcional"><textarea className="input h-16" value={f.explanation ?? ''} onChange={e => setF({ ...f, explanation: e.target.value })} placeholder="Exibida no gabarito ao concluir" /></Field>
       </div>
     </Modal>
   );
